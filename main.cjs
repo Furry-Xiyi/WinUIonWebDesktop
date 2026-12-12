@@ -121,11 +121,12 @@ else {
         if (!target.endsWith(path.sep + 'index.html')) return response
         const headers = new Headers(response.headers)
         headers.set('Content-Security-Policy', INDEX_CSP)
-        if (nativeMica && request.method === 'GET' && response.ok) {
-          const html = await response.text()
-          const content = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
+        if (process.platform === 'win32' && request.method === 'GET' && response.ok) {
+          // The desktop host already normalizes Windows text scale against monitor DPI.
+          let html = (await response.text()).replace(/<meta\s+name="text-scale"\s+content="scale"\s*\/?>/i, '<meta name="text-scale" content="legacy">')
+          if (nativeMica) html = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
           headers.delete('content-length')
-          return new Response(content, { status: response.status, statusText: response.statusText, headers })
+          return new Response(html, { status: response.status, headers })
         }
         return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
       }).catch(() => new Response(null, { status: 404 }))
@@ -955,6 +956,25 @@ function registerIpc() {
     BadgeGlyphs: Boolean(windowsBadge),
     JumpList: process.platform === 'win32' && app.isPackaged,
   }))
+  if (usesWebCaption) {
+    const postSystemMenu = require('koffi').load('user32.dll')
+      .func('bool __stdcall PostMessageW(void *hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam)')
+    ipcMain.on('gallery:window-system-menu', (event, anchor) => {
+      if (!captionSenderIsTrusted(event)) return
+      const win = BrowserWindow.fromWebContents(event.sender)
+      if (!win || win.isDestroyed() || !win.isFocused()) return
+      const zoom = win.webContents.getZoomFactor()
+      const bounds = win.getContentBounds()
+      const x = Math.round(anchor?.x * zoom)
+      const y = Math.round(anchor?.y * zoom)
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x >= bounds.width || y < 0 || y > 128) return
+      const point = screen.dipToScreenPoint({ x: bounds.x + x, y: bounds.y + y })
+      const coords = (point.x & 0xffff) | ((point.y & 0xffff) << 16)
+      const raw = win.getNativeWindowHandle()
+      const hwnd = raw.length === 8 ? raw.readBigUInt64LE() : BigInt(raw.readUInt32LE())
+      postSystemMenu(hwnd, 0x0112, 0xf090, coords) // WM_SYSCOMMAND / SC_MOUSEMENU
+    })
+  }
   ipcMain.handle('gallery:caption-theme', (event, dark) => {
     if (!senderIsTrusted(event) || typeof dark !== 'boolean') return false
     if (supportsColoredOverlay) BrowserWindow.fromWebContents(event.sender)?.setTitleBarOverlay(captionOverlay(dark))

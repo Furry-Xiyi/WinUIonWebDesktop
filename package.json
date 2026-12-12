@@ -1,12 +1,15 @@
 {
   "name": "winuionweb-desktop",
-  "version": "2026.1213.2",
+  "version": "2026.1213.5",
   "private": true,
   "description": "Native desktop host for WinUI on Web Gallery",
   "author": "Furry-Xiyi",
   "license": "MIT",
   "homepage": "https://github.com/Furry-Xiyi/WinUIonWebDesktop",
-  "repository": {"type": "git", "url": "git+https://github.com/Furry-Xiyi/WinUIonWebDesktop.git"},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Furry-Xiyi/WinUIonWebDesktop.git"
+  },
   "type": "commonjs",
   "main": "main.cjs",
   "types": "index.d.ts",
