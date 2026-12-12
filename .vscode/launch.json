@@ -1,0 +1,64 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "一键调试 · Electron 桌面壳",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/electron/dist/electron",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/electron/dist/electron.exe"
+      },
+      "osx": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+      },
+      "args": [
+        "--remote-debugging-port=9222",
+        "--remote-debugging-address=127.0.0.1",
+        "."
+      ],
+      "env": {
+        "WINUI_GALLERY_DESKTOP_DEBUG": "1",
+        "ELECTRON_ENABLE_LOGGING": "1"
+      },
+      "preLaunchTask": "准备 Gallery 调试产物",
+      "outputCapture": "std",
+      "console": "internalConsole",
+      "skipFiles": [
+        "<node_internals>/**"
+      ],
+      "serverReadyAction": {
+        "pattern": "DevTools listening on (ws://[^\\s]+)",
+        "action": "startDebugging",
+        "name": "Gallery · 页面调试"
+      }
+    },
+    {
+      "name": "Gallery · 页面调试",
+      "type": "pwa-chrome",
+      "request": "attach",
+      "address": "127.0.0.1",
+      "port": 9222,
+      "timeout": 20000,
+      "urlFilter": "gallery://app/WinUIonWeb/*",
+      "webRoot": "${workspaceFolder}/renderer-debug",
+      "pathMapping": {
+        "/WinUIonWeb/": "${workspaceFolder}/renderer-debug/"
+      },
+      "sourceMaps": true,
+      "resolveSourceMapLocations": [
+        "${workspaceFolder}/**",
+        "${workspaceFolder}/../WinUIonWebGallery/**",
+        "!**/node_modules/**"
+      ],
+      "presentation": {
+        "hidden": true
+      },
+      "sourceMapPathOverrides": {
+        "../../../WinUIonWebGallery/*": "${workspaceFolder}/../WinUIonWebGallery/*",
+        "gallery://app/WinUIonWebGallery/*": "${workspaceFolder}/../WinUIonWebGallery/*"
+      }
+    }
+  ]
+}

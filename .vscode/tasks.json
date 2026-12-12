@@ -1,0 +1,31 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "准备 Gallery 调试产物",
+      "type": "process",
+      "command": "${workspaceFolder}/node_modules/electron/dist/electron",
+      "windows": {
+        "command": "${workspaceFolder}/node_modules/electron/dist/electron.exe"
+      },
+      "osx": {
+        "command": "${workspaceFolder}/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+      },
+      "args": [
+        "${workspaceFolder}/scripts/prepare-debug.cjs"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "ELECTRON_RUN_AS_NODE": "1"
+        }
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated",
+        "clear": true
+      }
+    }
+  ]
+}

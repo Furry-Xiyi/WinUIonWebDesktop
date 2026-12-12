@@ -1,0 +1,1427 @@
+const fs = require('node:fs')
+const path = require('node:path')
+const { release: osRelease } = require('node:os')
+const { pathToFileURL } = require('node:url')
+const { app, BrowserWindow, WebContentsView, ipcMain, nativeTheme, net, Notification, protocol, screen, shell } = require('electron')
+const { APP_URL, appRoute, sampleDocument, samplePopup, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
+const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
+const readWindowsDpi = loadWindowsDpi()
+const product = 'WinUI on Web Gallery'
+const windowsBadge = require('./windows-badge.cjs').loadWindowsBadge()
+const appId = windowsBadge?.appUserModelId ?? 'com.furryxiyi.winuionwebgallery'
+const debug = !app.isPackaged && process.env.WINUI_GALLERY_DESKTOP_DEBUG === '1'
+const renderer = path.join(__dirname, debug ? 'renderer-debug' : 'renderer')
+// Windows 11 22H2 is the first release supporting the DWM backdrop API.
+const nativeMica = process.platform === 'win32' && Number(osRelease().split('.')[2]) >= 22621
+const setDarkBackdropMode = (() => {
+  if (!nativeMica) return null
+  try { return require('koffi').load('dwmapi.dll').func('int __stdcall DwmSetWindowAttribute(void *hwnd, int attr, void *value, int size)') }
+  catch { return null }
+})()
+const desktopAcrylic = (() => {
+  if (!nativeMica) return null
+  const directory = app.isPackaged ? path.join(process.resourcesPath, 'native-snap') : path.join(__dirname, 'native', 'bin')
+  const file = path.join(directory, 'win32-' + process.arch, 'desktop-acrylic-brush.dll')
+  if (!fs.existsSync(file)) return null
+  try {
+    const lib = require('koffi').load(file)
+    const queryRegion = lib.func('int __stdcall QuerySystemBackdropRegion(unsigned int mica)')
+    const setRegion = lib.func('int __stdcall SetSystemBackdropRegion(void *hwnd, unsigned int kind, int x, int y, unsigned int width, unsigned int height, unsigned int radius, unsigned int cropLeft, unsigned int cropTop, unsigned int cropRight, unsigned int cropBottom, unsigned int tint, unsigned int tintAlpha, unsigned int luminosityColor, unsigned int luminosity)')
+    const clearRegion = lib.func('void __stdcall ClearSystemBackdropRegion(void *hwnd)')
+    const regions = new WeakMap()
+
+    const handle = window => {
+      const bytes = window.getNativeWindowHandle()
+      return bytes.length === 8 ? bytes.readBigUInt64LE() : BigInt(bytes.readUInt32LE())
+    }
+    return {
+      supportsRegion(mica) { return queryRegion(mica ? 1 : 0) === 0 },
+      applyRegion(window, kind, shape, profile) {
+        const hwnd = handle(window)
+        const result = setRegion(hwnd, kind, ...shape, profile.tint, profile.tintAlpha, profile.luminosityColor, profile.luminosity)
+        if (result !== 0) {
+          if (smoke) console.warn('Native system backdrop region failed:', '0x' + (result >>> 0).toString(16))
+          return false
+        }
+        if (!regions.has(window)) {
+          const cleanup = () => { clearRegion(hwnd); regions.delete(window) }
+          regions.set(window, cleanup)
+          window.once('closed', cleanup)
+        }
+        return true
+      },
+      hasRegion(window) { return regions.has(window) },
+      clearRegion(window) {
+        const cleanup = regions.get(window)
+        if (cleanup) { window.removeListener('closed', cleanup); cleanup() }
+      }
+    }
+  } catch (error) { console.warn('Native Thin Acrylic could not load:', error.message); return null }
+})()
+const captionHeight = 46
+const usesWebCaption = process.platform === 'win32'
+const setNativeSnapRect = require('./windows-snap.cjs').loadWindowsSnap()
+const activeSnap = new WeakMap()
+const sampleCaptionWindows = new WeakMap()
+const supportsColoredOverlay = process.platform === 'linux'
+const captionOverlay = dark => ({ height: captionHeight, color: '#00000000', symbolColor: dark ? '#FFFFFF' : '#000000' })
+const INDEX_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "media-src 'self' data: blob: https:",
+  "font-src 'self' data: https:",
+  "connect-src 'self' https:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' blob: data: https:",
+  "manifest-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+const iconPath = path.join(__dirname, 'assets', process.platform === 'win32' ? 'AppIcon.ico' : 'AppIcon.png')
+const windows = new Set()
+const startupScreens = new WeakMap()
+const active = new Map()
+const notificationSurveys = new Map()
+const commonPlatforms = new Set(['win32', 'darwin', 'linux'])
+let currentRoute = routeFromArgs(process.argv)
+
+protocol.registerSchemesAsPrivileged([{ scheme: 'gallery', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }])
+app.setName(product)
+if (process.platform === 'win32') {
+  app.setAppUserModelId(debug ? appId + '.debug' : appId)
+  if (app.isPackaged) app.setToastActivatorCLSID('{D69DE4EA-8CE9-48FA-907B-408C5726193C}')
+}
+const smoke = process.argv.includes('--gallery-smoke')
+const checkSlowStartup = smoke && process.argv.includes('--gallery-smoke-startup-slow')
+let slowHeroRequested = false
+let releaseSlowHero
+const delayedHeroReady = checkSlowStartup ? new Promise(resolve => { releaseSlowHero = resolve }) : null
+if (smoke && process.argv.includes('--gallery-smoke-startup-reduced')) app.commandLine.appendSwitch('force-prefers-reduced-motion')
+if (smoke) {
+  const os = require('node:os')
+  app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'winuionweb-desktop-smoke-')))
+}
+if (debug && !smoke) app.setPath('userData', path.join(app.getPath('appData'), 'WinUI on Web Gallery Debug'))
+if (!app.requestSingleInstanceLock()) app.quit()
+else {
+  app.on('second-instance', (_, args) => { void present(routeFromArgs(args)) })
+  app.whenReady().then(async () => {
+    protocol.handle('gallery', async request => {
+      if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
+      const target = assetPath(renderer, request.url)
+      if (!target) return new Response(null, { status: 404 })
+      if (delayedHeroReady && /(?:^|[\\/])GalleryHeaderImage-[^\\/]+\.png$/i.test(target)) {
+        slowHeroRequested = true
+        await delayedHeroReady
+      }
+      return net.fetch(pathToFileURL(target).href, { method: request.method }).then(async response => {
+        if (!target.endsWith(path.sep + 'index.html')) return response
+        const headers = new Headers(response.headers)
+        headers.set('Content-Security-Policy', INDEX_CSP)
+        if (nativeMica && request.method === 'GET' && response.ok) {
+          const html = await response.text()
+          const content = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
+          headers.delete('content-length')
+          return new Response(content, { status: response.status, statusText: response.statusText, headers })
+        }
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+      }).catch(() => new Response(null, { status: 404 }))
+    })
+    app.on('activate', () => { void present(null) })
+    registerIpc()
+    registerBackdropIpc()
+    if (supportsInteractiveNotification()) {
+      updateOwnNotificationShortcut()
+      Notification.handleActivation(detail => {
+        const activation = parseNotificationActivation(detail)
+        if (!activation) return
+        void present(activation.Route).then(window => {
+          if (!activation.Survey || window.isDestroyed()) return
+          notificationSurveys.set(window.webContents.id, activation.Survey)
+          window.webContents.send('gallery:notification-survey-ready')
+        }).catch(error => console.error('Notification activation failed:', error))
+      })
+    }
+    try {
+      const startupAtHome = smoke && process.argv.includes('--gallery-smoke-startup-home')
+      const opening = present(smoke ? (startupAtHome ? '#/home' : '#/appnotification') : currentRoute)
+      if (checkSlowStartup && startupAtHome) {
+        try { await verifyWaitingForHomeArtwork() }
+        finally { releaseSlowHero?.() }
+      }
+      const win = await opening
+      if (smoke) {
+        if (process.argv.includes('--gallery-smoke-startup')) await verifyStartupScreen(win, startupAtHome)
+        if (startupAtHome) await win.loadURL(APP_URL + '#/appnotification')
+        const data = await win.webContents.executeJavaScript(`(async () => {
+          const bridge = window.winUIOnWebDesktop;
+          await new Promise((resolve, reject) => {
+            let frame = 0;
+            const check = () => {
+              if (document.querySelector('.app-notification-page')) resolve();
+              else if (++frame > 240) reject(new Error('Gallery route did not render: ' + location.hash + ' ' + document.body.innerText.slice(0,200)));
+              else setTimeout(check, 50);
+            };
+            check();
+          });
+          const capabilities = await bridge.GetCapabilities();
+          const rejectedNotification = await bridge.ShowNotification({Title:'Rejected', LaunchUrl:'https://example.invalid/'});
+          const rejectedJumpList = await bridge.SetJumpList([{Title:'Rejected', Route:'https://example.invalid/'}]);
+          const badge = capabilities.Badges ? await bridge.SetBadge(5) : null;
+          const nativeGlyphs = capabilities.BadgeGlyphs ? await Promise.all(${JSON.stringify(require('./badge-glyphs.cjs').BADGE_GLYPHS)}.map(glyph => bridge.SetBadgeGlyph(glyph))) : [];
+          const rejectedGlyph = capabilities.BadgeGlyphs ? await bridge.SetBadgeGlyph('invalid') : false;
+          const rejectedCount = await bridge.SetBadge(0x100000000);
+          const dot = await bridge.SetBadge();
+          if (${usesWebCaption} && (rejectedCount || dot)) throw new Error('Windows accepted an unsupported badge');
+          const clear = capabilities.Badges ? await bridge.ClearBadge() : null;
+          return { title: document.title, capabilities, badge, clear, nativeGlyphs, rejectedGlyph, rejectedNotification, rejectedJumpList,
+            snapNative: typeof window.electronAPI?.windowControls?.SetCaptionButtonHitTestMode === 'function',
+            node: typeof require, protocol: location.protocol, url: location.href };
+        })()`)
+        if (nativeMica) {
+          const layers = await win.webContents.executeJavaScript(`({
+            marker: document.documentElement.dataset.galleryDesktopBackdrop,
+            backgrounds: [document.documentElement, document.body, document.getElementById('app'), document.querySelector('.gallery-titlebar')]
+              .map(element => getComputedStyle(element).backgroundColor)
+          })`)
+          if (layers.marker !== 'mica' || layers.backgrounds.some(color => color !== 'rgba(0, 0, 0, 0)')) {
+            throw new Error('A web background is covering the Windows Mica backdrop: ' + JSON.stringify(layers))
+          }
+          console.log('Gallery Mica layers:', JSON.stringify(layers))
+        }
+        if (usesWebCaption) await verifyWindowsDpi(win)
+        const titleBarDetails = async () => win.webContents.executeJavaScript(`(async () => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const overlay = navigator.windowControlsOverlay;
+          const rect = overlay?.getTitlebarAreaRect();
+          const title = document.querySelector('.gallery-titlebar');
+          const parts = [...document.querySelectorAll('.gallery-titlebar-search input, .gallery-titlebar-search-button, .win-titlebar-back-button, .win-titlebar-pane-toggle-button, .win-titlebar-caption-button')]
+            .filter(el => el.getBoundingClientRect().width > 0 && getComputedStyle(el).display !== 'none');
+          const region = el => getComputedStyle(el).getPropertyValue('app-region') || getComputedStyle(el).getPropertyValue('-webkit-app-region');
+          const actions = parts.map(el => ({ noDrag: region(el) === 'no-drag', left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right }));
+          return { overlay: overlay?.visible, rect: rect?.toJSON(), viewport: innerWidth,
+            webButtons: document.querySelectorAll('.win-titlebar-caption-button').length,
+            drag: region(title), height: title.getBoundingClientRect().height,
+            top: title.getBoundingClientRect().top, actions };
+        })()`)
+        const wideTitleBar = await titleBarDetails()
+        win.setSize(620, 700)
+        const compactTitleBar = await titleBarDetails()
+        console.log('Gallery title bar:', JSON.stringify({ wide: wideTitleBar, compact: compactTitleBar }))
+        for (const state of [wideTitleBar, compactTitleBar]) {
+          const left = usesWebCaption ? 0 : state.rect?.left
+          const right = usesWebCaption ? state.viewport : state.rect?.right
+          if ((!usesWebCaption && (!state.overlay || !state.rect)) || !state.actions.length ||
+              state.webButtons !== (usesWebCaption ? 3 : 0) || state.drag !== 'drag' ||
+              state.actions.some(action => !action.noDrag || action.left < left - 1 || action.right > right + 1)) {
+            throw new Error('Caption ownership or interactive title bar bounds are invalid')
+          }
+        }
+        if (Boolean(setNativeSnapRect) !== data.snapNative) throw new Error('Native Snap preload did not match the host')
+        if (usesWebCaption) {
+          await verifyWebCaptionClicks(win)
+          await verifyMainTitleBarSearch(win)
+        }
+        if (process.platform === 'win32' && (windowsBadge
+          ? data.badge !== true || data.clear !== true || data.nativeGlyphs.length !== 13 || data.nativeGlyphs.some(value => value !== true) || data.rejectedGlyph
+          : data.capabilities.Badges || data.capabilities.BadgeDot || data.capabilities.BadgeGlyphs || data.nativeGlyphs.length)) {
+          throw new Error('Windows badge glyph demo failed')
+        }
+        if (process.argv.includes('--gallery-smoke-windows')) data.sampleWindows = await verifySampleWindows(win)
+        if (process.argv.includes('--gallery-smoke-app-window')) await verifyAppWindow(win)
+        if (process.argv.includes('--gallery-smoke-app-window-title-bar')) await verifyAppWindowTitleBar(win)
+        console.log('Gallery smoke:', JSON.stringify(data))
+        if (windowsBadge) fs.writeFileSync(path.join(app.getPath('temp'), 'winuionweb-msix-badge-smoke.json'), JSON.stringify(data))
+        if (data.node !== 'undefined' || data.protocol !== 'gallery:' || !data.title || data.rejectedNotification || data.rejectedJumpList) throw new Error('Invalid Gallery launch')
+        app.quit()
+      }
+    } catch (error) {
+      console.error('Gallery failed to open:', error)
+      app.exit(1)
+    }
+  })
+}
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
+
+function routeFromArgs(args) {
+  const entry = args.find(x => x.startsWith('--gallery-route='))
+  return entry ? appRoute(entry.slice('--gallery-route='.length)) : null
+}
+function trust(url) {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'gallery:' && parsed.host === 'app' && !parsed.username && !parsed.password &&
+      parsed.pathname === '/WinUIonWeb/' && !parsed.search && (!parsed.hash || !!appRoute(APP_URL + parsed.hash))
+  } catch { return false }
+}
+function connectWindowCaption(window, isCurrentDocument) {
+  if (usesWebCaption) {
+    const sendCaptionState = () => {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed() && isCurrentDocument(window.webContents.getURL())) {
+        window.webContents.send('gallery:caption-state-changed')
+      }
+    }
+    for (const name of ['maximize', 'unmaximize', 'restore']) window.on(name, sendCaptionState)
+    if (setNativeSnapRect) {
+      window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+        if (!mainFrame || inPlace) return
+        activeSnap.delete(window)
+        setNativeSnapRect(window)
+      })
+      window.hookWindowMessage(0x8379, () => {
+        if (activeSnap.get(window) === true && isCurrentDocument(window.webContents.getURL())) {
+          window.webContents.send('gallery:snap-caption-action', 'maximize')
+        }
+      })
+      window.hookWindowMessage(0x837a, parameter => {
+        if (activeSnap.get(window) !== true || !isCurrentDocument(window.webContents.getURL())) return
+        const state = parameter.readUInt32LE(0)
+        window.webContents.send('gallery:snap-caption-state', {
+          Button: state ? 'maximize' : null,
+          State: state === 2 ? 'pressed' : state === 1 ? 'pointerOver' : 'normal',
+        })
+      })
+    }
+  }
+}
+async function verifyWaitingForHomeArtwork() {
+  const deadline = Date.now() + 15000
+  const find = async predicate => {
+    while (Date.now() < deadline) {
+      const result = await predicate()
+      if (result) return result
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    throw new Error('Timed out detecting the deliberately delayed Gallery home image')
+  }
+  const window = await find(() => slowHeroRequested && windows.values().next().value)
+  const contents = window.webContents
+  await find(() => contents.executeJavaScript("Boolean(document.querySelector('.home-header-image[data-image-load-state=pending]'))"))
+  // The actual route and image control are already mounted. A readiness
+  // signal from Suspense alone would have exposed the incomplete frame.
+  await new Promise(resolve => setTimeout(resolve, 240))
+  const splash = startupScreens.get(window)
+  const status = await contents.executeJavaScript("document.querySelector('.home-header-image')?.dataset.imageLoadState")
+  if (!splash || splash.notified || splash.backingReady || status !== 'pending' || window.getBackgroundColor() === '#00000000') {
+    throw new Error('Splash released before its bundled home artwork finished')
+  }
+  console.log('Gallery startup: mounted home held opaque while its bundled hero image was blocked.')
+}
+async function verifyStartupScreen(window, startupAtHome) {
+  const splash = startupScreens.get(window)
+  if (!splash || !window.contentView.children.includes(splash.view)) throw new Error('Missing startup cover')
+  await splash.loaded
+  const contents = splash.view.webContents
+  if (window.getBackgroundColor() === '#00000000') throw new Error('Native startup background was transparent before Gallery readiness')
+  const probe = await contents.executeJavaScript("({ color: getComputedStyle(document.body).backgroundColor, logo: document.querySelector('img').naturalWidth, failed: !document.querySelector('p').hidden })")
+  if (!/^rgb\(/.test(probe.color) || !probe.logo || probe.failed) throw new Error('Startup cover is not opaque with its logo: ' + JSON.stringify(probe))
+  const original = window.getBounds()
+  const checkBounds = () => {
+    const [width, height] = window.getContentSize()
+    const bounds = splash.view.getBounds()
+    if (bounds.x || bounds.y || bounds.width !== width || bounds.height !== height) throw new Error('Splash does not cover the Gallery')
+  }
+  checkBounds()
+  window.setSize(645, 700)
+  checkBounds()
+  window.setBounds(original)
+  checkBounds()
+  const deadline = Date.now() + 15000
+  async function waitFor(predicate) {
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for Gallery startup')
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+  }
+  await waitFor(() => splash.notified)
+  const rootSelector = startupAtHome ? '.gallery-home-scroll' : '.app-notification-page'
+  if (checkSlowStartup && startupAtHome) {
+    const painted = await window.webContents.executeJavaScript("Boolean(document.querySelector('.home-header-image[data-image-load-state=ready] img')?.naturalWidth)")
+    if (!painted) throw new Error('Home hero was not decoded at the fade handoff')
+  }
+  if (!await window.webContents.executeJavaScript('Boolean(document.querySelector(' + JSON.stringify(rootSelector) + '))')) {
+    throw new Error('Startup announced readiness before the initial sample mounted')
+  }
+  if (!window.contentView.children.includes(splash.view)) throw new Error('Splash was uncovered while startup was held')
+  splash.holding = false
+  await splash.ready()
+  await waitFor(() => contents.isDestroyed())
+  if (window.contentView.children.includes(splash.view)) throw new Error('Startup view was not detached')
+  const fade = splash.fade
+  if (!fade || fade.end !== 0 || (process.argv.includes('--gallery-smoke-startup-reduced') && !fade.reduced) || (!fade.reduced && (fade.duration !== 167 || fade.timing !== 'linear' || fade.elapsed < 160 || !(fade.mid > 0 && fade.mid < 1)))) {
+    throw new Error('Startup did not complete the expected opacity transition: ' + JSON.stringify(fade))
+  }
+  console.log('Gallery startup: opaque until ready, 167 ms WinJS fade (or reduced-motion skip), final overlay removal passed.', JSON.stringify(fade))
+}
+function fadeStartupCover() {
+  const cover = document.body
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
+  const duration = 167
+  const timing = 'linear'
+  if (reduced) {
+    cover.style.opacity = '0'
+    return { reduced, end: Number(getComputedStyle(cover).opacity) }
+  }
+  return new Promise(resolve => {
+    const start = performance.now()
+    let mid = null
+    function step() {
+      const elapsed = performance.now() - start
+      const opacity = Math.max(0, 1 - elapsed / duration)
+      cover.style.opacity = String(opacity)
+      if (mid === null && opacity < 0.75 && opacity > 0) mid = Number(getComputedStyle(cover).opacity)
+      if (opacity > 0) {
+        // A splash can be occluded or minimized. A monotonic clock advances
+        // even when the compositor does not request animation frames.
+        setTimeout(step, 8)
+      } else resolve({ reduced, duration, timing, elapsed, mid, end: Number(getComputedStyle(cover).opacity) })
+    }
+    step()
+  })
+}
+function createStartupScreen(window, color, revealWindow) {
+  const view = new WebContentsView({ webPreferences: {
+    sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+  } })
+  const contents = view.webContents
+  const dark = nativeTheme.shouldUseDarkColors
+  const highContrast = nativeTheme.shouldUseHighContrastColors
+  const foreground = dark ? '#fff' : '#1a1a1a'
+  const zh = app.getLocale().toLowerCase().startsWith('zh')
+  const icon = fs.readFileSync(path.join(__dirname, 'assets', 'AppIcon.png')).toString('base64')
+  const layout = () => {
+    const [width, height] = window.getContentSize()
+    view.setBounds({ x: 0, y: 0, width, height })
+  }
+  view.setBackgroundColor(color)
+  window.contentView.addChildView(view)
+  layout()
+  window.on('resize', layout)
+  const loaded = contents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
+    '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">' +
+    '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}body{will-change:opacity;background:' + color +
+    ';color:' + foreground + ';font:14px system-ui;display:grid;place-items:center}' +
+    'img{width:96px;height:96px;object-fit:contain}p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
+    (highContrast ? '@media(forced-colors:active){body{will-change:opacity;background:Canvas;color:CanvasText}}' : '') + '</style>' +
+    '<img draggable="false" alt="WinUI on Web Gallery" src="data:image/png;base64,' + icon + '">' +
+    '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></html>'
+  )).catch(error => {
+    if (!contents.isDestroyed()) console.error('Gallery splash failed to load:', error)
+  })
+  // Keep the view opaque through the Gallery's first completed layout. Never use
+  // did-finish-load as the ready signal: the initial Vue route still loads asynchronously.
+  const failure = () => void loaded.then(() => {
+    if (!contents.isDestroyed()) void contents.executeJavaScript("document.querySelector('p').hidden = false").catch(() => {})
+  })
+  const watchdog = setTimeout(failure, 30000)
+  watchdog.unref()
+  const state = {
+    view, loaded, material: 'mica', notified: false, holding: smoke && process.argv.includes('--gallery-smoke-startup'),
+    handoff: null, fade: null, backingReady: false,
+    ready() {
+      state.notified = true
+      if (state.holding) return
+      return state.handoff ??= loaded.then(async () => {
+        if (window.isDestroyed() || !startupScreens.has(window)) return
+        clearTimeout(watchdog)
+        state.backingReady = true
+        try {
+          if (nativeMica) {
+            window.setBackgroundColor('#00000000')
+            window.setBackgroundMaterial(state.material)
+          } else window.setBackgroundColor('#202020')
+          revealWindow()
+          // The cover's body is still solid. Only its backing surface becomes
+          // transparent so the ready Gallery is visible through the fading body.
+          view.setBackgroundColor('#00000000')
+          // WinJS.UI.Animation.fadeOut uses a zero-delay, 167 ms linear fade.
+          state.fade = await contents.executeJavaScript('(' + fadeStartupCover.toString() + ')()')
+        } catch (error) {
+          if (!window.isDestroyed() && !contents.isDestroyed()) console.warn('Gallery startup fade skipped:', error.message)
+        } finally {
+          if (!window.isDestroyed() && startupScreens.has(window)) {
+            window.contentView.removeChildView(view)
+            cleanup()
+            if (window.isFocused()) window.webContents.focus()
+          }
+        }
+      })
+    },
+  }
+  function cleanup() {
+    clearTimeout(watchdog)
+    startupScreens.delete(window)
+    window.removeListener('resize', layout)
+    window.webContents.removeListener('did-fail-load', failedLoad)
+    window.webContents.removeListener('render-process-gone', failure)
+    if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false })
+  }
+  function failedLoad(_event, code, _description, _url, isMainFrame) {
+    if (isMainFrame && code !== -3) failure()
+  }
+  startupScreens.set(window, state)
+  window.webContents.on('did-fail-load', failedLoad)
+  window.webContents.on('render-process-gone', failure)
+  window.once('close', function onClose() {
+    if (startupScreens.has(window)) {
+      window.contentView.removeChildView(view)
+      cleanup()
+    }
+  })
+  void loaded.then(() => { if (!window.isDestroyed()) revealWindow() })
+}
+function createWindow() {
+  const startupColor = nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3'
+  const window = new BrowserWindow({
+    title: product, icon: iconPath, width: 1280, height: 880, minWidth: 620, minHeight: 440,
+    show: false, autoHideMenuBar: true, backgroundColor: startupColor,
+    titleBarStyle: 'hidden',
+    ...(smoke && usesWebCaption ? { opacity: 0, focusable: false } : {}),
+    // On Windows, the Gallery draws the caption buttons and calls the host directly.
+    // On other platforms Chromium keeps managing the native caption overlay.
+    ...(usesWebCaption ? {} : { titleBarOverlay: supportsColoredOverlay ? captionOverlay(nativeTheme.shouldUseDarkColors) : true }),
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false, backgroundThrottling: !smoke, additionalArguments: setNativeSnapRect ? ['--gallery-native-snap'] : [] },
+  })
+  syncWindowsScale(window, screen, readWindowsDpi)
+  windows.add(window)
+  connectWindowCaption(window, trust)
+  window.on('closed', () => windows.delete(window))
+  let presented = false
+  createStartupScreen(window, startupColor, () => {
+    if (presented || smoke) return
+    presented = true
+    window.show()
+    if (debug && process.argv.includes('--gallery-devtools') && windows.size === 1) window.webContents.openDevTools({ mode: 'detach' })
+  })
+  const contents = window.webContents
+  contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (isMainFrame && appRoute(url)?.split('?')[0] !== '#/systembackdropelement') desktopAcrylic?.clearRegion(window)
+  })
+  contents.on('did-navigate', () => desktopAcrylic?.clearRegion(window))
+  const notificationContentsId = contents.id
+  contents.once('destroyed', () => notificationSurveys.delete(notificationContentsId))
+  if (smoke) {
+    contents.on('preload-error', (_, filename, error) => console.error(filename, error))
+    contents.on('console-message', event => { if (event.level === 'error') console.error(event.message) })
+    contents.on('did-fail-load', (_, code, description, url) => console.error(code, description, url))
+  }
+  contents.on('will-attach-webview', event => event.preventDefault())
+  contents.on('will-frame-navigate', event => {
+    if (event.isMainFrame && !trust(event.url)) { event.preventDefault(); openExternal(event.url) }
+  })
+  contents.on('did-create-window', (child, details) => watchSampleWindow(child, samplePopup(contents.getURL(), details.url, 'popup=yes')))
+  contents.setWindowOpenHandler(({ url, features }) => {
+    const kind = samplePopup(contents.getURL(), url, features)
+    if (kind) return allowSampleWindow(kind)
+    if (trust(url)) {
+      const other = createWindow()
+      void other.loadURL(url).catch(error => { console.error(error); other.close() })
+    } else openExternal(url)
+    return { action: 'deny' }
+  })
+  return window
+}
+// Electron must create the popup itself: the adapters use the returned WindowProxy
+// and the same-origin opener to complete mounting and tab transfer.
+function allowSampleWindow(kind) {
+  return { action: 'allow', overrideBrowserWindowOptions: {
+    icon: iconPath, show: false, frame: true, titleBarStyle: usesWebCaption ? 'hidden' : 'default', titleBarOverlay: false,
+    ...(kind === 'tab' && usesWebCaption ? { minWidth: 360 } : {}),
+    autoHideMenuBar: true, backgroundColor: nativeMica && kind === 'backdrop' ? '#00000000' : nativeTheme.shouldUseDarkColors ? '#202020' : '#ffffff',
+    ...(smoke && usesWebCaption ? { opacity: 0, focusable: false } : {}),
+    webPreferences: {
+      preload: usesWebCaption ? path.join(__dirname, 'preload.cjs') : undefined,
+      additionalArguments: usesWebCaption ? ['--gallery-sample-caption', ...(setNativeSnapRect ? ['--gallery-native-snap'] : [])] : [],
+      sandbox: true,
+      contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false,
+      backgroundThrottling: !smoke },
+  } }
+}
+function watchSampleWindow(child, kind) {
+  if (!kind) { child.destroy(); return }
+  syncWindowsScale(child, screen, readWindowsDpi)
+  if (usesWebCaption) {
+    sampleCaptionWindows.set(child, kind)
+    connectWindowCaption(child, url => sampleDocument(url) === kind)
+  }
+  const contents = child.webContents
+  const check = (event, url) => { if (sampleDocument(url) !== kind) event.preventDefault() }
+  contents.on('will-attach-webview', event => event.preventDefault())
+  contents.on('will-frame-navigate', event => { if (event.isMainFrame) check(event, event.url) })
+  contents.on('will-redirect', event => { if (event.isMainFrame) check(event, event.url) })
+  if (smoke) contents.on('console-message', event => { if (event.level === 'error') console.error('Sample console:', event.message) })
+  contents.on('did-finish-load', () => {
+    if (!smoke && !child.isDestroyed() && sampleDocument(contents.getURL()) === kind) child.show()
+  })
+  contents.on('did-create-window', (other, details) => watchSampleWindow(other, samplePopup(contents.getURL(), details.url, 'popup=yes')))
+  contents.setWindowOpenHandler(({ url, features }) => {
+    const popupKind = samplePopup(contents.getURL(), url, features)
+    if (popupKind) return allowSampleWindow(popupKind)
+    if (sampleDocument(contents.getURL()) === kind) openExternal(url)
+    return { action: 'deny' }
+  })
+}
+
+function inspectWindowsBackdrop(win) {
+  const get = require('koffi').load('dwmapi.dll').func('int __stdcall DwmGetWindowAttribute(void *hwnd, int attr, void *value, int size)')
+  const hwnd = win.getNativeWindowHandle()
+  const value = Buffer.alloc(4)
+  const result = get(hwnd.length === 8 ? hwnd.readBigUInt64LE() : BigInt(hwnd.readUInt32LE()), 38, value, 4)
+  if (result !== 0) throw new Error('DWM backdrop read failed: ' + result)
+  return value.readInt32LE()
+}
+async function verifyInlineBackdrop(win, wait) {
+  win.setSize(1080, 800)
+  await win.loadURL(APP_URL + '#/systembackdropelement')
+  await wait(() => win.webContents.executeJavaScript('Boolean(document.querySelector(".backdrop-element-example"))'), 'Inline backdrop did not mount')
+  await win.webContents.executeJavaScript('document.querySelector(".content-dialog-close")?.click(); dispatchEvent(new Event("focus"))')
+  const inspect = () => win.webContents.executeJavaScript(`(() => {
+    const el = document.querySelector('.backdrop-element-example .win-system-backdrop-element')
+    const button = document.querySelector('.backdrop-element-example button')
+    const point = button?.getBoundingClientRect()
+    return { state: el?.dataset.systemBackdropState, region: el?.dataset.galleryNativeSystemRegion,
+      apertures: [...document.querySelectorAll('[data-gallery-native-region-hole]')].map(layer => getComputedStyle(layer,'::before').clipPath),
+      preview: el?.dataset.galleryBackdropPreview, mask: !!document.querySelector('.gallery-native-backdrop-mask'),
+      noise: el && el.querySelector('.win-acrylic-noise')?.style.backgroundImage.startsWith('url("data:image/png'),
+      clickThrough: !!point && button.contains(document.elementFromPoint(point.x+point.width/2, point.y+point.height/2)) }
+  })()`)
+  let last
+  await wait(async () => {
+    last = await inspect()
+    return last.state === 'Active' && last.region === 'acrylic' && last.apertures.length === 3
+      && last.apertures.every(path => path.startsWith('path(')) && !last.preview && !last.mask && last.noise
+      && last.clickThrough && desktopAcrylic?.hasRegion(win) && inspectWindowsBackdrop(win) === 2
+  }, 'Inline backdrop did not attach as an independent native layer').catch(error => {
+    throw new Error(error.message + ': ' + JSON.stringify(last) + ', DWM=' + inspectWindowsBackdrop(win))
+  })
+  const regions = await win.webContents.executeJavaScript(`(async () => {
+    const bridge = window.winUIOnWebBackdrop
+    const bounds = [40,180,120,70,10,0,0,0,0]
+    const thin = await bridge.ApplyRegion(0,bounds,{tint:0xf3f3f3,tintAlpha:0,luminosityColor:0xf3f3f3,luminosity:115})
+    const canMica = await bridge.SupportsRegion('mica')
+    const mica = canMica && await bridge.ApplyRegion(1,bounds,{tint:0xf3f3f3,tintAlpha:204,luminosityColor:0,luminosity:0})
+    const micaAlt = canMica && await bridge.ApplyRegion(2,bounds,{tint:0xdadada,tintAlpha:188,luminosityColor:0,luminosity:0})
+    return {thin,canMica,mica,micaAlt}
+  })()`)
+  if (!regions.thin || regions.canMica && (!regions.mica || !regions.micaAlt) || inspectWindowsBackdrop(win) !== 2) {
+    throw new Error('Native regions did not switch independently: ' + JSON.stringify(regions))
+  }
+  console.log('Independent native Acrylic/Thin/Mica regions:', JSON.stringify(regions))
+  await win.loadURL(APP_URL + '#/systembackdrops')
+  await wait(async () => !desktopAcrylic?.hasRegion(win) && inspectWindowsBackdrop(win) === 2 &&
+    !(await win.webContents.executeJavaScript('!!document.querySelector("[data-gallery-native-region-hole]")')), 'Inline system backdrop region was not released')
+}
+async function verifySampleWindows(window) {
+  const results = []
+  const cases = [
+    ['titlebar', ['TitleBarDragRegions', 'TitleBarEndToEnd'], '.titlebar-sample-window'],
+    ['systembackdrops', ['SystemBackdrops', 'SystemBackdrops', 'SystemBackdrops'], '.system-backdrop-window'],
+    ['createmultiplewindows', ['CreateMultipleWindows'], '.multiple-windows-sample-window'],
+    ['tabview', ['tab'], '.win-tab-view-pwa-window-content [role=tab]'],
+  ]
+  const wait = async (fn, label) => {
+    for (let n = 0; n < 160; n++) {
+      const value = await fn()
+      if (value) return value
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    throw new Error(label)
+  }
+  if (nativeMica) await verifyInlineBackdrop(window, wait)
+  for (const [route, variants, selector] of cases) {
+    await window.loadURL(APP_URL + '#/' + route)
+    const contents = window.webContents
+    const selectorByRoute = {
+      titlebar: '.control-example-root .example-display button',
+      systembackdrops: '.control-example-root .example-display button',
+      createmultiplewindows: '.control-example-root .example-display button',
+      tabview: '.control-example-root .example-display button',
+    }
+    const matches = route === 'titlebar' || route === 'systembackdrops' ? /^(show window|显示窗口|打开窗口)$/i
+      : route === 'createmultiplewindows' ? /^(create new window|创建新窗口|新建窗口)$/i
+      : /launch the sample|启动示例|打开示例|运行示例/i
+    for (let index = 0; index < variants.length; index++) {
+      const buttonScript = 'Array.from(document.querySelectorAll(' + JSON.stringify(selectorByRoute[route]) + ')).filter(b => ' + matches + '.test(b.textContent.trim()))'
+      const button = '(' + buttonScript + ')[' + index + ']'
+      await wait(() => contents.executeJavaScript(buttonScript + '.length === ' + variants.length + ' && Boolean(' + button + ' && !' + button + '.disabled)'), 'Missing launch button: ' + route + ' #' + index)
+      const before = new Set(BrowserWindow.getAllWindows())
+      await contents.executeJavaScript(button + '.click()', true)
+      const child = await wait(() => BrowserWindow.getAllWindows().find(item => !before.has(item)), 'No sample window: ' + route + ' #' + index)
+      try {
+        const variant = variants[index]
+        await wait(async () => {
+          const url = child.webContents.getURL()
+          if (variant === 'tab' ? sampleDocument(url) !== 'tab' : new URL(url || 'about:blank').searchParams.get('systemBackdropSampleKind') !== variant) return false
+          return child.webContents.executeJavaScript('Boolean(window.opener && document.querySelector(' + JSON.stringify(selector) + '))')
+        }, 'Sample content did not mount: ' + route + ' #' + index)
+        if (variant !== 'tab') {
+          await wait(() => child.webContents.executeJavaScript(`(() => {
+            const icon = document.querySelector('.win-titlebar-icon img')
+            const projectIcon = document.querySelector('link[rel="icon"]')
+            return Boolean(icon?.complete && icon.naturalWidth > 0 && projectIcon && icon.currentSrc === projectIcon.href)
+          })()`), 'Sample title bar did not load the packaged Gallery icon: ' + route + ' #' + index)
+        }
+        if (route === 'systembackdrops' && nativeMica) {
+          const expected = index === 2 ? 3 : 2
+          await wait(async () => inspectWindowsBackdrop(child) === expected && (await child.webContents.executeJavaScript('document.getElementById("app").dataset.systemBackdropState === "Active"')), 'Window did not receive the native backdrop #' + index)
+          const clear = await child.webContents.executeJavaScript('[document.documentElement, document.body, document.getElementById("app"), document.querySelector(".system-backdrop-window")].every(el => getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)")')
+          if (!clear) throw new Error('Opaque content covered the native sample window backdrop')
+          if (index === 2) {
+            await wait(() => child.webContents.executeJavaScript('(() => {const el=document.querySelector("#app[data-gallery-window-acrylic=Base]");const layer=el?.querySelector(":scope > .win-acrylic-visual"); const noise=layer?.querySelector(".win-acrylic-noise"); return !!layer && noise?.style.backgroundImage.startsWith("url(") && getComputedStyle(noise).opacity === "0.02" && getComputedStyle(layer).backdropFilter === "none" && getComputedStyle(el).backdropFilter === "none"})()'), 'Native Acrylic must have a separate texture layer')
+            const switches = await child.webContents.executeJavaScript(`(async () => {
+              const bridge = window.winUIOnWebBackdrop
+              return await bridge.SupportsThin() && await bridge.Apply(null, "acrylic-thin", "Light", true)
+            })()`)
+            if (!switches || inspectWindowsBackdrop(child) !== 3) throw new Error('Thin Acrylic did not preserve the native DWM root')
+            await child.webContents.executeJavaScript('window.winUIOnWebBackdrop.Apply(null, "mica", "Light", true)')
+            if (inspectWindowsBackdrop(child) !== 2) throw new Error('Mica was not restored after Acrylic')
+          }
+        } else if (await child.webContents.executeJavaScript('typeof window.winUIOnWebBackdrop !== "undefined"')) {
+          throw new Error('Unrelated sample received the native backdrop bridge')
+        }
+        if (await child.webContents.executeJavaScript('typeof require') !== 'undefined') throw new Error('Sample window leaked Node')
+        if (usesWebCaption) {
+          const inspect = () => child.webContents.executeJavaScript(`(() => {
+            const bar = document.querySelector('.win-titlebar')
+            const buttons = [...document.querySelectorAll('[data-titlebar-caption-button]')]
+            const region = el => getComputedStyle(el).getPropertyValue('app-region') || getComputedStyle(el).getPropertyValue('-webkit-app-region');
+            return { bridge: typeof window.electronAPI?.windowControls?.ToggleMaximize === 'function',
+              isolated: typeof window.winUIOnWebDesktop === 'undefined',
+              overlay: navigator.windowControlsOverlay?.visible === true,
+              count: buttons.length, top: bar?.getBoundingClientRect().top,
+              drag: bar && region(bar),
+              noDrag: buttons.every(button => region(button) === 'no-drag') }
+          })()`)
+          await verifyWindowsDpi(child)
+          const chrome = await wait(async () => { const state = await inspect(); return state.count === 3 && state }, 'Missing custom child caption')
+          if (!chrome.bridge || !chrome.isolated || chrome.overlay || chrome.top !== 0 || chrome.drag !== 'drag' || !chrome.noDrag) {
+            throw new Error('Child title bar is not integrated: ' + JSON.stringify(chrome))
+          }
+          if (variant === 'tab') await verifyTabCaptionLayout(child, wait)
+          await verifyWebCaptionClicks(child)
+          const closed = new Promise(resolve => child.once('closed', resolve))
+          void child.webContents.executeJavaScript(`document.querySelector('[data-titlebar-caption-button="close"]').click()`).catch(() => {})
+          await wait(() => child.isDestroyed(), 'Child custom close button did not close its window')
+          await closed
+        }
+        results.push(route + '#' + index)
+      } catch (error) { if (!child.isDestroyed()) console.error('Sample state:', child.webContents.getURL(), await child.webContents.executeJavaScript('JSON.stringify({ origin: window.location.origin, opener: !!window.opener, body: document.body?.innerText?.slice(0,450), bridge: !!window.__winuiTabViewPwaBridgeV1 })')); throw error } finally { if (!child.isDestroyed()) child.close() }
+    }
+  }
+  return results
+}
+
+async function verifyTabCaptionLayout(window, wait) {
+  const contents = window.webContents
+  const layout = () => contents.executeJavaScript(`(() => {
+    const strip = document.querySelector('[data-part="TabContainerGrid"]')
+    const tabs = strip.querySelector('[data-part="ScrollViewer"]')
+    const panel = document.querySelector('[data-part="TabContentPresenter"]')
+    const buttons = [...document.querySelectorAll('[data-titlebar-caption-button]')]
+    const box = el => el.getBoundingClientRect()
+    const band = box(strip), scroll = box(tabs)
+    const add = box(strip.querySelector('[data-part="AddButton"]'))
+    const lastRight = Math.max(scroll.right, add.right)
+    return { top: band.top, height: band.height, panelTop: box(panel).top,
+      count: strip.querySelectorAll('[role=tab]').length,
+      overflow: Boolean(strip.querySelector('[data-part="ScrollIncreaseButton"]')),
+      valid: buttons.length === 3 && buttons.every(button => {
+        const r = box(button), h = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2)
+        return r.top >= band.top - 1 && r.bottom <= band.bottom + 1 && r.left >= lastRight - 1 && button.contains(h)
+      }) && Math.abs(box(buttons.at(-1)).right - innerWidth) < 2 }
+  })()`)
+  const check = async (label, overflow = false) => {
+    let state
+    await wait(async () => {
+      state = await layout()
+      return state.valid && Math.abs(state.top) < 1 && Math.abs(state.panelTop - state.height) < 2 &&
+        state.height <= 48 && (!overflow || (state.overflow && state.count >= 12))
+    }, 'TabView must share one caption row at ' + label).catch(error => { throw new Error(error.message + ': ' + JSON.stringify(state)) })
+  }
+  const original = window.getSize()
+  await check('initial width')
+  await contents.executeJavaScript(`(() => { for (let n = 0; n < 10; n++) document.querySelector('[data-part="AddButton"]').click() })()`)
+  window.setSize(390, original[1])
+  await check('narrow width with overflowing tabs', true)
+  window.setSize(...original)
+  await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))))')
+  await check('restored width')
+}
+async function verifyWindowsDpi(window) {
+  const nativeDpi = readWindowsDpi?.(window)
+  if (!nativeDpi) throw new Error('Cannot verify native Window DPI')
+  const rendererDpr = await window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => resolve(devicePixelRatio)))')
+  const monitorDpr = nativeDpi / 96
+  const electronDpr = screen.getDisplayMatching(window.getBounds()).scaleFactor
+  if (Math.abs(rendererDpr - monitorDpr) > 0.005) {
+    throw new Error('Gallery renderer does not match native DPI: ' + JSON.stringify({ rendererDpr, monitorDpr, electronDpr }))
+  }
+  console.log('Gallery Windows DPI:', JSON.stringify({ monitorDpr, rendererDpr, electronDpr }))
+}
+
+async function verifyMainTitleBarSearch(window) {
+  const contents = window.webContents
+  const minSize = window.getMinimumSize()
+  const bounds = window.getBounds()
+  const wait = async (expression) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await contents.executeJavaScript(expression)) return
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    throw new Error('Main title-bar search: ' + expression)
+  }
+  try {
+    window.setMinimumSize(360, minSize[1])
+    window.setSize(360, bounds.height)
+    await wait(`(() => {
+      const button = document.querySelector('.gallery-titlebar-search-button')
+      const field = document.querySelector('.gallery-titlebar-search')
+      const caption = document.querySelector('[data-titlebar-caption-button=minimize]')
+      if (!button || field || !caption) return false
+      const box = button.getBoundingClientRect()
+      return box.width >= 24 && box.right < caption.getBoundingClientRect().left &&
+        getComputedStyle(button).getPropertyValue('app-region') === 'no-drag'
+    })()`)
+    await contents.executeJavaScript("document.querySelector('.gallery-titlebar-search-button').click()")
+    await wait("!!document.querySelector('.gallery-compact-search-popup input')")
+    window.setSize(850, bounds.height)
+    await wait("!!document.querySelector('.gallery-titlebar-search input') && !document.querySelector('.gallery-compact-search-popup, .win-asb-popup')")
+  } finally {
+    window.setMinimumSize(...minSize)
+    window.setBounds(bounds)
+  }
+  console.log('Gallery main title-bar search: narrow button, caption hit-test clearance, and popup teardown passed.')
+}
+
+async function verifyWebCaptionClicks(window) {
+  const contents = window.webContents
+  const notificationContentsId = contents.id
+  contents.once('destroyed', () => notificationSurveys.delete(notificationContentsId))
+  const cdp = contents.debugger
+  const wait = async (check, message) => {
+    for (let count = 0; count < 100; count++) {
+      if (await check()) return
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    throw new Error(message)
+  }
+  const current = () => contents.executeJavaScript(`document.querySelector('[data-titlebar-caption-button="maximize"]').getAttribute('aria-pressed')`)
+  const clickCaption = async () => {
+    const x = await contents.executeJavaScript(`(() => {
+      const button = document.querySelector('[data-titlebar-caption-button="maximize"]');
+      const r = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, hit: hit === button || button.contains(hit) };
+    })()`)
+    if (!x.hit) throw new Error('The maximize/restore button is covered.')
+    await cdp.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x.x, y: x.y })
+    await cdp.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x: x.x, y: x.y })
+    await cdp.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: x.x, y: x.y })
+  }
+  cdp.attach('1.3')
+  try {
+    await contents.executeJavaScript(`window.galleryTrustedCaptionClicks = 0;
+      document.addEventListener('click', event => {
+        if (event.isTrusted && event.target.closest('[data-titlebar-caption-button="maximize"]')) {
+          window.galleryTrustedCaptionClicks++;
+        }
+      }, true);`)
+    await clickCaption()
+    await wait(async () => window.isMaximized() && await current() === 'true', 'Caption click did not maximize the window.').catch(async error => { throw new Error(error.message + ' native=' + window.isMaximized() + ' state=' + await current() + ' clicks=' + await contents.executeJavaScript('window.galleryTrustedCaptionClicks')) })
+    await clickCaption()
+    await wait(async () => !window.isMaximized() && await current() === 'false', 'Caption click did not restore the window.')
+    const clicks = await contents.executeJavaScript('window.galleryTrustedCaptionClicks')
+    if (clicks !== 2) throw new Error('Expected two trusted caption clicks, got ' + clicks)
+    console.log('Gallery caption click regression: maximize -> restore, native state and glyph synchronized.')
+  } finally { cdp.detach() }
+}
+
+function openExternal(raw) {
+  let url
+  try { url = new URL(raw) } catch { return }
+  if (url.protocol === 'https:' && !url.username && !url.password) void shell.openExternal(url.href).catch(console.error)
+}
+async function present(route) {
+  if (!app.isReady()) { currentRoute = route; await app.whenReady() }
+  let window = BrowserWindow.getFocusedWindow() ?? windows.values().next().value
+  if (!window) {
+    window = createWindow()
+    await window.loadURL(APP_URL + (route ?? ''))
+  } else {
+    if (route) await window.loadURL(APP_URL + route)
+    if (!smoke) {
+      if (window.isMinimized()) window.restore()
+      window.show()
+      window.focus()
+    }
+  }
+  return window
+}
+function senderIsTrusted(event) {
+  return [...windows].some(window => !window.isDestroyed() && window.webContents === event.sender) &&
+    event.senderFrame && event.senderFrame === event.sender.mainFrame && trust(event.senderFrame.url)
+}
+// A sample may only use caption IPC for its own window, never Gallery system APIs.
+function captionSenderIsTrusted(event) {
+  if (senderIsTrusted(event)) return true
+  if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return false
+  const kind = sampleCaptionWindows.get(BrowserWindow.fromWebContents(event.sender))
+  return !!kind && sampleDocument(event.senderFrame.url) === kind
+}
+function register(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => senderIsTrusted(event) ? fn(...args) : false)
+}
+function setBackdropTheme(win, theme) {
+  if (!setDarkBackdropMode) return true
+  const hwnd = win.getNativeWindowHandle()
+  const value = Buffer.alloc(4)
+  value.writeInt32LE(theme === 'Dark' ? 1 : 0)
+  return setDarkBackdropMode(hwnd.length === 8 ? hwnd.readBigUInt64LE() : BigInt(hwnd.readUInt32LE()), 20, value, 4) === 0
+}
+function backdropSender(event, scope) {
+  if (!nativeMica || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) return null
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.isDestroyed()) return null
+  const url = event.senderFrame.url
+  if (scope === 'window') {
+    return sampleCaptionWindows.get(win) === 'backdrop' && sampleDocument(url) === 'backdrop' &&
+      new URL(url).searchParams.get('systemBackdropSampleKind') === 'SystemBackdrops' ? win : null
+  }
+  return scope === 'application' && senderIsTrusted(event) ? win : null
+}
+function registerBackdropIpc() {
+  const validBrushProfile = profile => profile && ['tint', 'tintAlpha', 'luminosityColor', 'luminosity'].every(key =>
+    Number.isInteger(profile[key]) && profile[key] >= 0 && profile[key] <=
+      (key === 'tint' || key === 'luminosityColor' ? 0xffffff : 255))
+  const regionWindow = event => {
+    const win = backdropSender(event, 'application')
+    return win && appRoute(event.senderFrame.url)?.split('?')[0] === '#/systembackdropelement' ? win : null
+  }
+  ipcMain.handle('gallery:backdrop-region-capabilities', (event, mode) =>
+    !!regionWindow(event) && (mode === 'acrylic' || mode === 'mica') && desktopAcrylic?.supportsRegion(mode === 'mica') === true)
+  ipcMain.handle('gallery:set-backdrop-region', (event, kind, shape, profile) => {
+    const win = regionWindow(event)
+    if (!win || ![0, 1, 2].includes(kind) || !Array.isArray(shape) || shape.length !== 9 ||
+      !shape.every((n, i) => Number.isInteger(n) && n >= (i < 2 ? -16384 : 0) && n <= 16384) ||
+      !validBrushProfile(profile)) return false
+    return desktopAcrylic?.applyRegion(win, kind, shape, profile) === true
+  })
+  ipcMain.handle('gallery:clear-backdrop-region', event => {
+    const win = backdropSender(event, 'application')
+    if (!win) return false
+    desktopAcrylic?.clearRegion(win)
+    return true
+  })
+  ipcMain.handle('gallery:backdrop-capabilities', (event, scope) => !!backdropSender(event, scope))
+  ipcMain.handle('gallery:thin-backdrop-capabilities', (event, scope) => !!backdropSender(event, scope))
+  ipcMain.handle('gallery:set-backdrop', (event, scope, id, material, theme, active = true) => {
+    const win = backdropSender(event, scope)
+    if (!win || id !== null || typeof active !== 'boolean' ||
+      !['none', 'mica', 'tabbed', 'acrylic', 'acrylic-thin'].includes(material) || !['Light', 'Dark'].includes(theme)) return false
+    try {
+      if (!setBackdropTheme(win, theme)) throw new Error('Could not apply the backdrop theme')
+      // DWMSBT_TRANSIENTWINDOW is the OS-provided Desktop Acrylic root.
+      // The Gallery paints the reduced AcrylicBrush overlay without blur.
+      const backdrop = material === 'acrylic-thin' || material === 'acrylic' ? (active ? 'acrylic' : 'none') : material
+      const startup = startupScreens.get(win)
+      if (startup && !startup.backingReady) startup.material = backdrop
+      else win.setBackgroundMaterial(backdrop)
+      return true
+    } catch (error) {
+      console.warn('Windows backdrop unavailable:', error.message)
+      return false
+    }
+  })
+}
+function registerIpc() {
+  ipcMain.on('gallery:startup-ready', event => {
+    if (!senderIsTrusted(event)) return
+    startupScreens.get(BrowserWindow.fromWebContents(event.sender))?.ready()
+  })
+  register('gallery:capabilities', () => ({
+    Notifications: Notification.isSupported(),
+    NotificationFeatures: {
+      HeroImage: process.platform === 'win32' && Notification.isSupported(),
+      Sound: process.platform === 'win32' && Notification.isSupported(),
+      Progress: process.platform === 'win32' && Notification.isSupported(),
+      Controls: supportsInteractiveNotification(),
+    },
+    Badges: process.platform === 'win32' ? Boolean(windowsBadge) : commonPlatforms.has(process.platform),
+    BadgeDot: process.platform === 'darwin',
+    BadgeGlyphs: Boolean(windowsBadge),
+    JumpList: process.platform === 'win32' && app.isPackaged,
+  }))
+  ipcMain.handle('gallery:caption-theme', (event, dark) => {
+    if (!senderIsTrusted(event) || typeof dark !== 'boolean') return false
+    if (supportsColoredOverlay) BrowserWindow.fromWebContents(event.sender)?.setTitleBarOverlay(captionOverlay(dark))
+    return true
+  })
+  ipcMain.handle('gallery:snap-caption-mode', (event, mode) => {
+    if (!setNativeSnapRect || !captionSenderIsTrusted(event) || (mode !== 'Web' && mode !== 'NativeSnap')) return false
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!window) return false
+    activeSnap.set(window, mode === 'NativeSnap')
+    if (mode === 'Web') setNativeSnapRect(window)
+    return true
+  })
+  ipcMain.on('gallery:snap-caption-rect', (event, values) => {
+    if (!setNativeSnapRect || !captionSenderIsTrusted(event) || !Array.isArray(values) || values.length !== 4 ||
+        values.some(value => !Number.isInteger(value) || value < 0 || value > 512)) return
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (window && activeSnap.get(window) === true) setNativeSnapRect(window, values)
+  })
+  // Only a trusted Gallery frame may act on its own BrowserWindow.
+  ipcMain.handle('gallery:window-control', (event, operation) => {
+    if (!usesWebCaption || !captionSenderIsTrusted(event)) return false
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!window || window.isDestroyed()) return false
+    switch (operation) {
+      case 'is-maximized': return window.isMaximized()
+      case 'minimize': window.minimize(); return true
+      case 'toggle-maximize':
+        if (window.isMaximized()) window.unmaximize()
+        else window.maximize()
+        return true
+      case 'close': setImmediate(() => { if (!window.isDestroyed()) window.close() }); return true
+      default: return false
+    }
+  })
+  register('gallery:notification', showNotification)
+  ipcMain.handle('gallery:notification-survey-take', event => {
+    if (!senderIsTrusted(event) || new URL(event.senderFrame.url).hash !== '#/appnotification') return null
+    const survey = notificationSurveys.get(event.sender.id) ?? null
+    notificationSurveys.delete(event.sender.id)
+    return survey
+  })
+  register('gallery:set-badge', count => setBadge(count === undefined ? -1 : count))
+  register('gallery:set-badge-glyph', setBadgeGlyph)
+  register('gallery:clear-badge', () => setBadge(0))
+  register('gallery:jump-list', setJumpList)
+}
+function supportsInteractiveNotification() {
+  return process.platform === 'win32' && Notification.isSupported() && typeof Notification.handleActivation === 'function'
+}
+
+function updateOwnNotificationShortcut() {
+  if (!app.isPackaged || windowsBadge || smoke) return
+  const shortcut = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', product + '.lnk')
+  try {
+    if (!fs.existsSync(shortcut)) return
+    const details = shell.readShortcutLink(shortcut)
+    if (fs.realpathSync(details.target).toLowerCase() !== fs.realpathSync(process.execPath).toLowerCase()) return
+    if (details.appUserModelId === appId && details.toastActivatorClsid?.toLowerCase() === app.toastActivatorCLSID.toLowerCase()) return
+    shell.writeShortcutLink(shortcut, 'update', { appUserModelId: appId, toastActivatorClsid: app.toastActivatorCLSID })
+  } catch (error) { console.warn('Unable to update Gallery notification shortcut:', error.message) }
+}
+
+function nativeImageFile(src) {
+  if (!src) return undefined
+  const target = assetPath(renderer, src)
+  if (!target || !/\.(png|jpe?g|ico)$/i.test(target) || !fs.existsSync(target)) return undefined
+  return target
+}
+
+function toastImageUrl(target) {
+  if (!target) return undefined
+  // The Windows notification service cannot open Electron ASAR virtual paths.
+  const actual = target.replace(/app\.asar([/\\])/, 'app.asar.unpacked$1')
+  return fs.existsSync(actual) ? pathToFileURL(actual).href : undefined
+}
+
+function showNotification(input) {
+  const data = notificationPayload(input)
+  if (!data || !Notification.isSupported()) return false
+  const isWindows = process.platform === 'win32'
+  if ((data.Survey && !supportsInteractiveNotification()) || (!isWindows && (data.Progress || data.Sound || data.Image))) return false
+  const icon = nativeImageFile(data.Icon)
+  const image = nativeImageFile(data.Image)
+  if (data.Image && !image) return false
+  const options = { title: data.Title, body: data.Body ?? '', icon: icon ?? iconPath, tag: data.Tag }
+  if (isWindows) {
+    const hero = toastImageUrl(image)
+    if (data.Image && !hero) return false
+    options.toastXml = buildNotificationXml(data, { logo: toastImageUrl(icon), hero })
+  }
+  const notification = new Notification(options)
+  const key = data.Tag || Symbol()
+  active.get(key)?.close()
+  if (active.size >= 32) {
+    const oldest = active.keys().next().value
+    active.get(oldest)?.close()
+    active.delete(oldest)
+  }
+  active.set(key, notification)
+  const remove = () => { if (active.get(key) === notification) active.delete(key) }
+  if (process.platform !== 'win32') notification.once('close', remove)
+  notification.once('failed', (_, error) => { console.error('Notification failed:', error); remove() })
+  notification.once('click', () => {
+    remove()
+    if (!supportsInteractiveNotification()) void present(data.Route).catch(console.error)
+  })
+  return new Promise(resolve => {
+    const timeout = setTimeout(() => complete(false), 4000)
+    function complete(result) {
+      clearTimeout(timeout)
+      notification.off('show', shown)
+      notification.off('failed', failed)
+      resolve(result)
+    }
+    const shown = () => complete(true)
+    const failed = () => complete(false)
+    notification.once('show', shown)
+    notification.once('failed', failed)
+    try { notification.show() } catch { remove(); complete(false) }
+  })
+}
+
+function setBadgeGlyph(glyph) {
+  return windowsBadge?.SetBadgeAsGlyph(glyph) ?? false
+}
+function setBadge(count) {
+  if (!Number.isSafeInteger(count) || count < -1) return false
+  if (process.platform === 'win32') return windowsBadge?.SetBadgeAsCount(count) ?? false
+  if (process.platform === 'darwin') return count < 0 ? app.setBadgeCount() : app.setBadgeCount(count)
+  return process.platform === 'linux' && count >= 0 && app.setBadgeCount(count)
+}
+function setJumpList(input) {
+  if (process.platform !== 'win32' || !app.isPackaged) return false
+  const items = jumpItems(input)
+  if (!items) return false
+  return app.setUserTasks(items.map(item => ({
+    program: process.execPath, arguments: '--gallery-route=' + item.Route, title: item.Title,
+    description: item.Description ?? '', iconPath: process.execPath, iconIndex: 0,
+  })))
+}
+
+const { parseSample, buildWindowOptions, updateLiveWindow, loadFrameAdapter, isTitleBarSample, getTitleBarPresentation } = require('./app-window.cjs')
+const sampleFrame = loadFrameAdapter()
+const appWindowSampleUrl = APP_URL + '?appWindowSample=1'
+const appWindowSamples = new Map()
+const getOwnAppWindow = event => {
+  if (event.senderFrame !== event.sender.mainFrame || event.senderFrame?.url.split('#', 1)[0] !== appWindowSampleUrl) return null
+  const child = BrowserWindow.fromWebContents(event.sender)
+  return appWindowSamples.has(child) && !child.isDestroyed() ? child : null
+}
+const sampleTitleBar = child => {
+  const sample = appWindowSamples.get(child)?.sample
+  if (!sample || !isTitleBarSample(sample)) return undefined
+  return getTitleBarPresentation(sample, child.isFocused(), nativeTheme.shouldUseDarkColors)
+}
+const updateSampleTitleBar = child => {
+  if (child.isDestroyed()) return
+  const titleBar = sampleTitleBar(child)
+  if (!titleBar) return
+  child.setTitleBarOverlay(titleBar.Caption)
+  if (child.sampleCaptionHeight !== titleBar.Caption.height) {
+    child.sampleCaptionHeight = titleBar.Caption.height
+    // Electron on Windows recalculates the overlay geometry on bounds updates.
+    if (!child.isMaximized() && !child.isMinimized()) child.setBounds(child.getBounds())
+  }
+  sendAppWindowState(child)
+}
+const windowState = child => ({
+  TitleBar: sampleTitleBar(child),
+  Maximizable: child.isMaximizable(),
+  Minimizable: child.isMinimizable(),
+  IsMaximized: child.isMaximized(),
+})
+const sendAppWindowState = child => {
+  if (!child.isDestroyed() && child.webContents.getURL().split('#',1)[0] === appWindowSampleUrl) {
+    child.webContents.send('gallery:app-window-state', windowState(child))
+  }
+}
+const getAppWindowOwner = (event, sample) => {
+  if (process.platform !== 'win32' || event.senderFrame !== event.sender.mainFrame ||
+      appRoute(event.senderFrame?.url)?.split('?')[0] !== (sample && isTitleBarSample(sample) ? '#/appwindowtitlebar' : '#/appwindow')) return null
+  const parent = BrowserWindow.fromWebContents(event.sender)
+  return parent && windows.has(parent) ? parent : null
+}
+ipcMain.handle('gallery:update-app-windows', (event, input) => {
+  const sample = parseSample(input)
+  const owner = getAppWindowOwner(event, sample)
+  if (!owner || !sample) return false
+  let success = true
+  for (const [child, entry] of appWindowSamples) {
+    if (entry.owner !== owner || entry.sample.Mode !== sample.Mode || child.isDestroyed()) continue
+    const area = screen.getDisplayMatching(owner.getBounds()).workArea
+    if (!updateLiveWindow(child, entry.sample, sample, area, sampleFrame)) { success = false; continue }
+    entry.sample = sample
+    if (isTitleBarSample(sample)) updateSampleTitleBar(child)
+    else sendAppWindowState(child)
+  }
+  return success
+})
+ipcMain.handle('gallery:read-app-window', event => {
+  const child = getOwnAppWindow(event)
+  const data = appWindowSamples.get(child)?.sample
+  if (!data) return null
+  const { Title, Mode, Body, Close, Locale } = data
+  return { Title, Mode, Body, Close, Locale, Mica: nativeMica, ...windowState(child) }
+})
+ipcMain.on('gallery:app-window-action', (event, action) => {
+  const child = getOwnAppWindow(event)
+  const entry = appWindowSamples.get(child)
+  if (!entry) return
+  const {Mode} = entry.sample
+  const presenter = Mode === 'overlapped' || Mode === 'limits'
+  const after = callback => {
+    clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => { if (!child.isDestroyed()) callback() }, 3000)
+  }
+  if (action === 'close') child.close()
+  else if (Mode === 'custom' && (action === 'hide' || action === 'show')) {
+    clearTimeout(entry.timer)
+    child.hide()
+    if (action === 'show') after(() => { child.show(); child.focus() })
+  } else if (presenter && action === 'maximize') {
+    if (child.isMaximized()) child.unmaximize()
+    else if (child.isMaximizable()) child.maximize()
+    sendAppWindowState(child)
+  }
+  else if (presenter && child.isMinimizable() && (action === 'minimize' || action === 'restore')) {
+    clearTimeout(entry.timer)
+    child.minimize()
+    if (action === 'restore') after(() => { child.restore(); child.focus() })
+  }
+})
+ipcMain.handle('gallery:app-window', async (event, input) => {
+  const sample = parseSample(input)
+  const parent = getAppWindowOwner(event, sample)
+  if (!parent || !windows.has(parent) || !sample || appWindowSamples.size >= 10) return false
+  if (sample.Mode === 'modal' && [...appWindowSamples.values()].some(entry => entry.modalOwner === parent)) return false
+  const monitor = screen.getDisplayMatching(parent.getBounds())
+  if (sample.Mode === 'custom' && !smoke) {
+    for (const [existing, entry] of appWindowSamples) {
+      if (entry.owner === parent && entry.sample.Mode === 'custom' && !existing.isDestroyed() && !existing.isVisible()) {
+        clearTimeout(entry.timer)
+        existing.show()
+        existing.focus()
+        return true
+      }
+    }
+  }
+  const titleBarSample = isTitleBarSample(sample)
+  if (titleBarSample) {
+    for (const [existing, entry] of appWindowSamples) {
+      if (entry.owner === parent && entry.sample.Mode === sample.Mode && !existing.isDestroyed()) {
+        entry.sample = sample
+        existing.focus()
+        updateSampleTitleBar(existing)
+        return true
+      }
+    }
+  }
+  const options = buildWindowOptions(sample, monitor.workArea, parent, iconPath, smoke)
+  if (titleBarSample) {
+    options.titleBarStyle = 'hidden'
+    options.titleBarOverlay = getTitleBarPresentation(sample, false, nativeTheme.shouldUseDarkColors).Caption
+  }
+  if (nativeMica) options.backgroundColor = '#00000000'
+  options.webPreferences.preload = path.join(__dirname,'app-window-preload.cjs')
+  const child = new BrowserWindow(options)
+  if (titleBarSample) child.sampleCaptionHeight = options.titleBarOverlay.height
+  if (nativeMica) child.setBackgroundMaterial('mica')
+  if (sample.Mode === 'overlapped') sampleFrame?.apply(child, sample.Border, sample.TitleBar)
+  for (const name of ['maximize','unmaximize','minimize','restore']) child.on(name, () => sendAppWindowState(child))
+  const entry = { sample, owner: parent, modalOwner: sample.Mode === 'modal' ? parent : null, timer: undefined }
+  appWindowSamples.set(child, entry)
+  const onSampleAppearanceChanged = () => updateSampleTitleBar(child)
+  if (titleBarSample) {
+    child.on('focus', onSampleAppearanceChanged)
+    child.on('blur', onSampleAppearanceChanged)
+    nativeTheme.on('updated', onSampleAppearanceChanged)
+  }
+  if (smoke) {
+    child.webContents.on('preload-error', (_, file, error) => console.error(file, error))
+    child.webContents.on('console-message', event => { if (event.level === 'error') console.error(event.message) })
+  }
+  child.setMenu(null)
+  const closeWithParent = () => { if (!child.isDestroyed()) child.destroy() }
+  syncWindowsScale(child, screen, readWindowsDpi)
+  parent.once('closed', closeWithParent)
+  child.once('closed', () => {
+    clearTimeout(entry.timer)
+    appWindowSamples.delete(child)
+    parent.removeListener('closed', closeWithParent)
+    if (titleBarSample) {
+      nativeTheme.removeListener('updated', onSampleAppearanceChanged)
+      if (!parent.isDestroyed() && appRoute(parent.webContents.getURL())?.split('?')[0] === '#/appwindowtitlebar')
+        parent.webContents.send('gallery:app-window-closed', sample.Mode)
+    }
+  })
+  child.webContents.setWindowOpenHandler(() => ({action:'deny'}))
+  child.webContents.on('will-navigate',(event, url) => {
+    event.preventDefault()
+
+  })
+  child.webContents.on('before-input-event',(event,inputEvent) => {
+    if(inputEvent.type === 'keyDown' && inputEvent.key === 'Escape') {event.preventDefault(); child.close()}
+  })
+  try {
+    await child.loadURL(appWindowSampleUrl)
+    if (child.isDestroyed()) return false
+    if (sample.Mode !== 'fullscreen') {
+      const { x, y, width, height } = options
+      child.setBounds({x,y,width,height})
+    }
+    child.setTitle(sample.Title)
+    if (!smoke) child.show()
+    return true
+  } catch {
+    closeWithParent()
+    return false
+  }
+})
+async function verifyAppWindowTitleBar(owner) {
+  const assert = require('node:assert/strict')
+  const contents = owner.webContents
+  const invoke = (method, options) => contents.executeJavaScript('window.winUIOnWebDesktop.' + method + '(' + JSON.stringify(options) + ')')
+  const common = { Title:'AppWindowTitleBar smoke', Body:'Official window body', Close:'Close', Locale:'en-US' }
+  const themed = {...common, Mode:'titlebar-theme', PreferredTheme:'Dark'}
+  assert.equal(await invoke('ShowAppWindow', themed), false, 'IPC must reject unrelated routes')
+  await owner.loadURL(APP_URL + '#/appwindowtitlebar')
+  const wait = (target, selector) => target.executeJavaScript('new Promise((resolve,reject)=>{let n=0;const t=setInterval(()=>{if(document.querySelector('+JSON.stringify(selector)+')){clearInterval(t);resolve()}else if(++n>220){clearInterval(t);reject(Error("Missing sample control"))}},25)})')
+  await wait(contents, '.app-window-title-bar-page')
+  assert.equal(await contents.executeJavaScript('document.querySelectorAll("[data-titlebar-example]").length'),3)
+  assert.equal(await invoke('ShowAppWindow', {...common, Mode:'center'}), false, 'other samples remain route-scoped')
+  const modes = [
+    {...common, Mode:'titlebar-colors', Colors:{
+      BackgroundColor:'#F2F6FA', ForegroundColor:'#1E2933', ButtonBackgroundColor:'#3B82F6', ButtonForegroundColor:'#FFFFFF',
+      ButtonHoverBackgroundColor:'#2563EB', ButtonHoverForegroundColor:'#FFFFFF', InactiveBackgroundColor:'#E5EAF0',
+      InactiveForegroundColor:'#6B7280', ButtonInactiveBackgroundColor:'#CBD5E1', ButtonInactiveForegroundColor:'#475569',
+      ButtonPressedBackgroundColor:'#1D4ED8', ButtonPressedForegroundColor:'#FFFFFF',
+    }},
+    {...common, Mode:'titlebar-extend', ExtendsContentIntoTitleBar:true, PreferredHeightOption:'Tall'},
+    themed,
+  ]
+  for (const sample of modes) {
+    assert.equal(await invoke('ShowAppWindow', sample),true)
+    const child = [...appWindowSamples].find(([,entry]) => entry.sample.Mode === sample.Mode)?.[0]
+    try {
+      assert.ok(child)
+      await wait(child.webContents,'.sample-titlebar-drag')
+      const childRead = () => child.webContents.executeJavaScript('window.winUIOnWebAppWindowSample.GetContent()')
+      assert.equal((await childRead()).Body,common.Body)
+      assert.equal(await child.webContents.executeJavaScript('document.querySelector(".sample-titlebar-window").textContent.includes("Official window body")'),true)
+      if (nativeMica) assert.equal(inspectWindowsBackdrop(child),2)
+      child.showInactive()
+      const overlayGeometry = () => child.webContents.executeJavaScript('navigator.windowControlsOverlay.getTitlebarAreaRect().height')
+      const originalOverlayHeight = sample.Mode === 'titlebar-extend' ? await overlayGeometry() : 0
+      let updated
+      switch (sample.Mode) {
+        case 'titlebar-colors':
+          updated = {...sample, Colors:{...sample.Colors, ButtonBackgroundColor:'#112233'}}
+          break
+        case 'titlebar-extend':
+          assert.equal((await childRead()).TitleBar.Caption.height,48)
+          assert.equal((await childRead()).TitleBar.ContentInset,0)
+          updated = {...sample, ExtendsContentIntoTitleBar:false}
+          break
+        default:
+          assert.equal((await childRead()).TitleBar.Caption.color,'#202020')
+          updated = {...sample, PreferredTheme:'Light'}
+      }
+      assert.equal(await invoke('UpdateAppWindows',updated),true)
+      const {TitleBar} = await childRead()
+      if (sample.Mode === 'titlebar-colors') assert.equal(TitleBar.Caption.color,'#112233')
+      if (sample.Mode === 'titlebar-extend') {
+        assert.equal(TitleBar.ContentInset,32)
+        await new Promise(resolve => setTimeout(resolve,250))
+        const actualHeight = await overlayGeometry()
+        // CSS pixels differ from native DIPs when the host normalizes Windows text scaling.
+        assert.ok(Math.abs(actualHeight * 1.5 - originalOverlayHeight) <= 3,
+          'native caption height changes from Tall to Standard: ' + originalOverlayHeight + ' -> ' + actualHeight)
+      }
+      if (sample.Mode === 'titlebar-theme') assert.equal(TitleBar.Caption.color,'#F3F3F3')
+      const closed = contents.executeJavaScript('new Promise((resolve,reject)=>{const timer=setTimeout(()=>{stop();reject(Error("No caption sample close event"))},3000);const stop=window.winUIOnWebDesktop.SubscribeAppWindowClosed(mode=>{clearTimeout(timer);stop();resolve(mode)})})')
+      await contents.executeJavaScript('true')
+      child.close()
+      assert.equal(await closed,sample.Mode)
+    } finally {
+      if (child && !child.isDestroyed()) child.destroy()
+    }
+  }
+  console.log('AppWindowTitleBar: scoped IPC, three real windows, live updates, Mica and close signals verified.')
+}
+
+async function verifyAppWindow(owner) {
+  const contents=owner.webContents
+  const common={Title:'AppWindow <test>',Body:'Local sample',Close:'Close',Locale:'en-US'}
+  const payload=(mode,options)=>({ ...common, Mode:mode, ...options })
+  const invoke=(p)=>contents.executeJavaScript('window.winUIOnWebDesktop.ShowAppWindow('+JSON.stringify(p)+')')
+  const center=payload('center')
+  if (await invoke(center)) throw new Error('AppWindow call accepted outside AppWindow route')
+  await owner.loadURL(APP_URL + '#/appwindow')
+  await contents.executeJavaScript('new Promise((resolve,reject)=>{let n=0;const i=setInterval(()=>{if(document.querySelector(".app-window-page")){clearInterval(i);resolve()}else if(++n>200){clearInterval(i);reject(Error("AppWindow page missing"))}},40)})')
+  if (await invoke(payload('overlapped',{AlwaysOnTop:true,Maximizable:false,Minimizable:false,Resizable:false,Border:false,TitleBar:true}))) throw new Error('Invalid AppWindow options accepted')
+  const work=screen.getDisplayMatching(owner.getBounds()).workArea
+  const modes=[
+    [payload('custom',{Width:500,Height:300,X:70,Y:55}), child => {const b=child.getBounds();return Math.abs(b.width-500)<=2&&Math.abs(b.height-300)<=2&&Math.abs(b.x-work.x-70)<=2&&Math.abs(b.y-work.y-55)<=2}],
+    [center,child=>{const b=child.getBounds();return Math.abs(b.x-(work.x+(work.width-b.width)/2))<=2&&Math.abs(b.y-(work.y+(work.height-b.height)/2))<=2}],
+    [payload('overlapped',{AlwaysOnTop:true,Maximizable:false,Minimizable:false,Resizable:false,Border:true,TitleBar:false}),child=>child.isAlwaysOnTop()&&!child.isMaximizable()&&!child.isMinimizable()&&!child.isResizable()],
+    [payload('limits',{MinWidth:400,MinHeight:340,MaxWidth:550,MaxHeight:400}), child=>child.getMinimumSize().join() === '400,340'&&child.getMaximumSize().join()==='550,400'&&!child.isMaximizable()],
+    [payload('modal'),child=>child.getParentWindow()===owner&&child.isModal()],
+    [payload('fullscreen'),child=>{child.setFullScreen(true);return child.isFullScreen()}],
+    [payload('compact',{Size:'Small'}),child=>child.isAlwaysOnTop()&&!child.isMaximizable()&&child.getBounds().width<work.width],
+  ]
+  for(const [p, check] of modes){
+    const before=new Set(BrowserWindow.getAllWindows())
+    if(!await invoke(p)) throw new Error('AppWindow rejected mode '+p.Mode)
+    const child=BrowserWindow.getAllWindows().find(w=>!before.has(w))
+    try{
+      if(!child || !check(child)) throw new Error('Native behavior did not match '+p.Mode+': '+JSON.stringify(child?.getBounds()))
+      const count = {custom:3,center:0,overlapped:4,limits:4,modal:2,fullscreen:1,compact:0}[p.Mode]
+      const info = await child.webContents.executeJavaScript('new Promise((resolve,reject)=>{let n=0; const i=setInterval(()=>{const root=document.querySelector(".appwindow-sample-root"); if(root){clearInterval(i); resolve({buttons:root.querySelectorAll("button.win-btn").length,title:root.querySelector(".appwindow-sample-title")?.textContent,bg:getComputedStyle(root).backgroundColor,isolated:typeof require === "undefined"})}else if(++n>150){clearInterval(i);reject(Error("Library sample controls did not mount"))}},25)})')
+      if(child.getTitle()!==common.Title || !info.isolated || info.buttons!==count ||
+        (['center','modal','fullscreen','compact'].includes(p.Mode) && !info.title)) throw new Error('AppWindow template mismatch: '+p.Mode+' '+JSON.stringify(info))
+      if(nativeMica && (inspectWindowsBackdrop(child)!==2 || info.bg!=='rgba(0, 0, 0, 0)')) throw new Error('AppWindow Mica missing: '+p.Mode+' '+JSON.stringify(info))
+      const update = opts => contents.executeJavaScript('window.winUIOnWebDesktop.UpdateAppWindows('+JSON.stringify({...p,...opts})+')')
+      const evalChild = code => child.webContents.executeJavaScript(code)
+      const waitForButton = async label => {
+        for(let tries=0; tries<100; tries++) {
+          if ((await evalChild('document.querySelector("[data-window-action=maximize]")?.textContent.trim()')) === label) return
+          await new Promise(r=>setTimeout(r,30))
+        }
+        throw new Error('Maximize label did not update: '+label)
+      }
+      if(p.Mode==='custom') {
+        if(!await update({Title:'Live title',Width:540,Height:320,X:85,Y:75})) throw new Error('Live custom settings rejected')
+        const live=child.getBounds()
+        if(child.getTitle()!=='Live title'|| Math.abs(live.width-540)>2 || Math.abs(live.height-320)>2 ||
+          Math.abs(live.x-work.x-85)>2 || Math.abs(live.y-work.y-75)>2) throw new Error('Live title/bounds incorrect: '+JSON.stringify(live))
+      }
+      if(p.Mode==='overlapped') {
+        if(!await update({AlwaysOnTop:false,Maximizable:true,Minimizable:true,Resizable:true,Border:true,TitleBar:true})) throw new Error('Live presenter settings rejected')
+        if(child.isAlwaysOnTop() || !child.isMaximizable() || !child.isMinimizable() || !child.isResizable() ||
+          sampleFrame?.get(child)!==0x00c00000) throw new Error('Live native presenter flags incorrect')
+        const maximize = 'document.querySelector("[data-window-action=maximize]").click()'
+        await waitForButton('Maximize')
+        await evalChild(maximize)
+        await waitForButton('Restore')
+        if(!child.isMaximized()) throw new Error('Live button did not maximize')
+        await evalChild(maximize)
+        await waitForButton('Maximize')
+        if(child.isMaximized()) throw new Error('Live button did not restore')
+        if(!await update({AlwaysOnTop:false,Maximizable:true,Minimizable:true,Resizable:true,Border:false,TitleBar:false}) ||
+          sampleFrame?.get(child)!==0) throw new Error('Live frame did not remove the title bar/border')
+      }
+      if(p.Mode==='limits') {
+        if(!await update({MinWidth:420,MinHeight:330,MaxWidth:530,MaxHeight:390}) ||
+          child.getMinimumSize().join()!=='420,330' || child.getMaximumSize().join()!=='530,390') throw new Error('Live sizing constraints incorrect')
+      }
+      if(p.Mode==='compact') {
+        const initial=child.getBounds().width
+        if(!await update({Size:'Large'}) || child.getBounds().width<=initial) throw new Error('Live compact size did not grow')
+      }
+      const closed = new Promise((resolve,reject)=>{ const timer=setTimeout(()=>reject(new Error('AppWindow close action timeout: '+p.Mode)),4000); child.once('closed',()=>{clearTimeout(timer);resolve()}) })
+      void child.webContents.executeJavaScript('document.querySelector("[data-close]") ? document.querySelector("[data-close]").click() : window.winUIOnWebAppWindowSample.Action("close")').catch(()=>{})
+      await closed
+    } catch (error) { if (child && !child.isDestroyed()) console.error('AppWindow renderer:', await child.webContents.executeJavaScript('({url: location.href, bridge: typeof window.winUIOnWebAppWindowSample, text: document.body.innerText.slice(0,140), button: document.querySelector("[data-close]")?.outerHTML})')); throw error
+    } finally { if(child && !child.isDestroyed())child.destroy() }
+  }
+  console.log('AppWindow: seven real windows, bounds, modal parent, fullscreen, topmost, host scoping, and close verified.')
+}

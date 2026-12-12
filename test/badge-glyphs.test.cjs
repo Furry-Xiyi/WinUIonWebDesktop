@@ -1,0 +1,10 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { BADGE_GLYPHS } = require('../badge-glyphs.cjs')
+const fs = require('node:fs')
+test('the native XML values match the public glyph enumeration', () => {
+  const native = fs.readFileSync(require.resolve('../native/taskbar-badge.cpp'), 'utf8')
+  const values = Array.from(native.matchAll(/L"([a-zA-Z]+)"/g), m => m[1]).slice(0, BADGE_GLYPHS.length)
+  assert.deepEqual(values, BADGE_GLYPHS.map(glyph => glyph[0].toLowerCase() + glyph.slice(1)))
+  assert.equal(new Set(values).size, 13)
+})

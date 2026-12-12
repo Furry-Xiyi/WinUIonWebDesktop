@@ -1,0 +1,17 @@
+node_modules/
+renderer/
+release/
+download-cache/
+
+renderer-debug/
+
+native/bin/
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+.npmrc
+*.log

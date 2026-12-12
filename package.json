@@ -1,0 +1,95 @@
+{
+  "name": "winuionweb-desktop",
+  "version": "2026.1213.2",
+  "private": true,
+  "description": "Native desktop host for WinUI on Web Gallery",
+  "author": "Furry-Xiyi",
+  "license": "MIT",
+  "homepage": "https://github.com/Furry-Xiyi/WinUIonWebDesktop",
+  "repository": {"type": "git", "url": "git+https://github.com/Furry-Xiyi/WinUIonWebDesktop.git"},
+  "type": "commonjs",
+  "main": "main.cjs",
+  "types": "index.d.ts",
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
+    "stage:gallery": "node scripts/stage-gallery.cjs",
+    "debug:prepare": "node scripts/prepare-debug.cjs",
+    "debug:check": "npm run debug:prepare && node scripts/check-debug.cjs",
+    "start": "npm run stage:gallery && electron .",
+    "package": "npm run make:win --",
+    "build:snap": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-snap.ps1",
+    "build:thin-acrylic": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-thin-acrylic.ps1",
+    "make:win": "npm --prefix ../WinUIonWebGallery run build && npm run build:snap && npm run build:thin-acrylic && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-installers.ps1",
+    "make:msix": "npm run make:win --",
+    "make:mac": "npm run stage:gallery && electron-builder --mac --publish never",
+    "make:linux": "npm run stage:gallery && electron-builder --linux --publish never",
+    "test": "node --test",
+    "smoke": "npm run stage:gallery && node scripts/smoke.cjs"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.furryxiyi.winuionwebgallery",
+    "productName": "WinUI on Web Gallery",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "contract.cjs",
+      "badge-glyphs.cjs",
+      "windows-snap.cjs",
+      "windows-dpi.cjs",
+      "app-window.cjs",
+      "app-window-preload.cjs",
+      "windows-badge.cjs",
+      "renderer/**",
+      "assets/**"
+    ],
+    "win": {
+      "icon": "assets/AppIcon.ico",
+      "target": "nsis",
+      "extraResources": [
+        {
+          "from": "native/bin",
+          "to": "native-snap",
+          "filter": [
+            "**/snap-caption.dll",
+            "**/taskbar-badge.dll",
+            "**/desktop-acrylic-brush.dll"
+          ]
+        }
+      ]
+    },
+    "mac": {
+      "icon": "assets/AppIcon.png",
+      "target": "dmg",
+      "category": "public.app-category.developer-tools"
+    },
+    "linux": {
+      "icon": "assets/AppIcon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "maintainer": "Furry-Xiyi <Furry-Xiyi@users.noreply.github.com>"
+    },
+    "nsis": {
+      "createStartMenuShortcut": true
+    },
+    "asarUnpack": [
+      "assets/**",
+      "renderer/assets/*.png",
+      "renderer/assets/*.jpg",
+      "renderer/assets/*.jpeg"
+    ],
+    "npmRebuild": false
+  },
+  "optionalDependencies": {
+    "koffi": "3.5.0"
+  }
+}
