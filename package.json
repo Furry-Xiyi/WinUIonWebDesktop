@@ -22,7 +22,9 @@
     "package": "npm run make:win --",
     "build:snap": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-snap.ps1",
     "build:thin-acrylic": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-thin-acrylic.ps1",
-    "make:win": "npm --prefix ../WinUIonWebGallery run build && npm run build:snap && npm run build:thin-acrylic && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-installers.ps1",
+    "build:system-accent": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-system-accent.ps1",
+    "build:ink-pen": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-ink-pen-haptics.ps1",
+    "make:win": "npm --prefix ../WinUIonWebGallery run build && npm run build:snap && npm run build:thin-acrylic && npm run build:system-accent && npm run build:ink-pen && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-installers.ps1",
     "make:msix": "npm run make:win --",
     "make:mac": "npm run stage:gallery && electron-builder --mac --publish never",
     "make:linux": "npm run stage:gallery && electron-builder --linux --publish never",
@@ -46,6 +48,8 @@
       "badge-glyphs.cjs",
       "windows-snap.cjs",
       "windows-dpi.cjs",
+      "windows-accent.cjs",
+      "windows-ink-pen.cjs",
       "app-window.cjs",
       "app-window-preload.cjs",
       "windows-badge.cjs",
@@ -62,7 +66,9 @@
           "filter": [
             "**/snap-caption.dll",
             "**/taskbar-badge.dll",
-            "**/desktop-acrylic-brush.dll"
+            "**/desktop-acrylic-brush.dll",
+            "**/system-accent.dll",
+            "**/ink-pen-haptics.dll"
           ]
         }
       ]

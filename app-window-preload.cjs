@@ -1,4 +1,15 @@
 const { contextBridge, ipcRenderer } = require('electron')
+if (process.isMainFrame && process.platform === 'win32' && location.protocol === 'gallery:' &&
+    location.host === 'app' && location.pathname === '/WinUIonWeb/') {
+  contextBridge.exposeInMainWorld('winUIOnWebSystemAccent', Object.freeze({
+    Subscribe(callback) {
+      const listener = (_event, color) => callback(color)
+      ipcRenderer.on('gallery:system-accent-changed', listener)
+      return () => ipcRenderer.removeListener('gallery:system-accent-changed', listener)
+    }
+  }))
+}
+
 if (process.isMainFrame && location.protocol === 'gallery:' && location.host === 'app' &&
     location.pathname === '/WinUIonWeb/' && location.search === '?appWindowSample=1') {
   contextBridge.exposeInMainWorld('winUIOnWebAppWindowSample', Object.freeze({

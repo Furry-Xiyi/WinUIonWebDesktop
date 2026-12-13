@@ -2,7 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { release: osRelease } = require('node:os')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, WebContentsView, ipcMain, nativeTheme, net, Notification, protocol, screen, shell } = require('electron')
+const { app, BrowserWindow, WebContentsView, ipcMain, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
 const { APP_URL, appRoute, sampleDocument, samplePopup, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
 const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
 const readWindowsDpi = loadWindowsDpi()
@@ -61,6 +61,7 @@ const desktopAcrylic = (() => {
 const captionHeight = 46
 const usesWebCaption = process.platform === 'win32'
 const setNativeSnapRect = require('./windows-snap.cjs').loadWindowsSnap()
+const inkPen = require('./windows-ink-pen.cjs').loadWindowsInkPen()
 const activeSnap = new WeakMap()
 const sampleCaptionWindows = new WeakMap()
 const supportsColoredOverlay = process.platform === 'linux'
@@ -86,6 +87,32 @@ const startupScreens = new WeakMap()
 const active = new Map()
 const notificationSurveys = new Map()
 const commonPlatforms = new Set(['win32', 'darwin', 'linux'])
+const readWindowsAccent = require('./windows-accent.cjs').loadWindowsAccent()
+const normalizeSystemAccent = rgba =>
+  typeof rgba === 'string' && /^[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(rgba) ? '#' + rgba.slice(0, 6) : null
+const readSystemAccent = () => {
+  if (process.platform !== 'win32') return null
+  const palette = readWindowsAccent?.()
+  if (palette) return palette
+  try {
+    const AccentColor = normalizeSystemAccent(systemPreferences.getAccentColor())
+    return AccentColor ? { AccentColor } : null
+  } catch { return null }
+}
+const sentAccent = new WeakMap()
+let smokeAccentOverride
+const broadcastSystemAccent = (accent = smokeAccentOverride ?? readSystemAccent()) => {
+  const key = JSON.stringify(accent)
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+    const url = new URL(window.webContents.getURL() || 'about:blank')
+    if (url.protocol === 'gallery:' && url.host === 'app' && url.pathname === '/WinUIonWeb/') {
+      if (sentAccent.get(window.webContents) === key) continue
+      sentAccent.set(window.webContents, key)
+      window.webContents.send('gallery:system-accent-changed', accent)
+    }
+  }
+}
 let currentRoute = routeFromArgs(process.argv)
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'gallery', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }])
@@ -125,6 +152,8 @@ else {
           // The desktop host already normalizes Windows text scale against monitor DPI.
           let html = (await response.text()).replace(/<meta\s+name="text-scale"\s+content="scale"\s*\/?>/i, '<meta name="text-scale" content="legacy">')
           if (nativeMica) html = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
+          const accent = readSystemAccent()
+          if (accent) html = html.replace(/<html\b/i, `<html data-gallery-system-accent='${JSON.stringify(accent)}'`)
           headers.delete('content-length')
           return new Response(html, { status: response.status, headers })
         }
@@ -133,6 +162,18 @@ else {
     })
     app.on('activate', () => { void present(null) })
     registerIpc()
+    if (process.platform === 'win32') {
+      // Electron's notification can miss changes to the WinUI palette when
+      // title-bar coloring is disabled. Read UISettings while any Gallery window is visible.
+      systemPreferences.on('accent-color-changed', () => broadcastSystemAccent())
+      systemPreferences.on('color-changed', () => broadcastSystemAccent())
+      app.on('browser-window-focus', () => broadcastSystemAccent())
+      const watchAccent = setInterval(() => {
+        if (BrowserWindow.getAllWindows().some(window => window.isVisible() && !window.isMinimized())) broadcastSystemAccent()
+      }, 500)
+      watchAccent.unref()
+      app.once('will-quit', () => clearInterval(watchAccent))
+    }
     registerBackdropIpc()
     if (supportsInteractiveNotification()) {
       updateOwnNotificationShortcut()
@@ -230,6 +271,40 @@ else {
           ? data.badge !== true || data.clear !== true || data.nativeGlyphs.length !== 13 || data.nativeGlyphs.some(value => value !== true) || data.rejectedGlyph
           : data.capabilities.Badges || data.capabilities.BadgeDot || data.capabilities.BadgeGlyphs || data.nativeGlyphs.length)) {
           throw new Error('Windows badge glyph demo failed')
+        }
+        if (process.platform === 'win32' && process.argv.includes('--gallery-smoke-ink-pen')) {
+          const bridge = await win.webContents.executeJavaScript(
+            "typeof window.winUIOnWebInkPen?.Begin === 'function' && typeof window.winUIOnWebInkPen?.End === 'function'"
+          )
+          if (!bridge || !inkPen?.isWatching(win) || inkPen.begin(win, 42, 'BallpointPen'))
+            throw new Error('Ink pen host unavailable or accepted a stroke without native pen contact')
+          data.inkPen = 'Native bridge armed; no hardware contact correctly skipped'
+        }
+        if (process.platform === 'win32' && process.argv.includes('--gallery-smoke-system-accent')) {
+          const initial = readSystemAccent()
+          const initialCss = await win.webContents.executeJavaScript(
+            "document.documentElement.style.getPropertyValue('--winui-system-accent-color')"
+          )
+          if (!initial?.AccentColorDark1 || !initial.AccentColorLight2 || initialCss !== initial.AccentColor)
+            throw new Error('Gallery did not read the WinRT palette on launch')
+          const sample = { ...initial, AccentColor: '#29834a', DarkThemeAccentColor: '#65c693', AccentColorLight2: '#65c693' }
+          // Exercise the polling path even without a live OS notification.
+          smokeAccentOverride = sample
+          const observed = await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+            const expected = '${sample.AccentColor}';
+            const style = document.documentElement.style;
+            let remaining = 90;
+            const check = () => {
+              const accent = style.getPropertyValue('--winui-system-accent-color');
+              const dark = style.getPropertyValue('--winui-system-accent-color-dark');
+              if (accent === expected && dark === '${sample.DarkThemeAccentColor}') resolve({ accent, dark });
+              else if (--remaining) setTimeout(check, 32);
+              else reject(new Error('Live native accent did not reach the renderer'));
+            };
+            check();
+          })`)
+          smokeAccentOverride = undefined
+          data.systemAccent = { initial, ...observed }
         }
         if (process.argv.includes('--gallery-smoke-windows')) data.sampleWindows = await verifySampleWindows(win)
         if (process.argv.includes('--gallery-smoke-app-window')) await verifyAppWindow(win)
@@ -489,6 +564,7 @@ function createWindow() {
   })
   syncWindowsScale(window, screen, readWindowsDpi)
   windows.add(window)
+  inkPen?.watch(window)
   connectWindowCaption(window, trust)
   window.on('closed', () => windows.delete(window))
   let presented = false
@@ -939,6 +1015,13 @@ function registerBackdropIpc() {
   })
 }
 function registerIpc() {
+  ipcMain.on('gallery:ink-pen-begin', (event, stroke, tool) => {
+    if (!inkPen || !senderIsTrusted(event) || new URL(event.senderFrame.url).hash !== '#/inkcanvas') return
+    inkPen.begin(BrowserWindow.fromWebContents(event.sender), stroke, tool)
+  })
+  ipcMain.on('gallery:ink-pen-end', (event, stroke) => {
+    if (inkPen && senderIsTrusted(event)) inkPen.end(BrowserWindow.fromWebContents(event.sender), stroke)
+  })
   ipcMain.on('gallery:startup-ready', event => {
     if (!senderIsTrusted(event)) return
     startupScreens.get(BrowserWindow.fromWebContents(event.sender))?.ready()

@@ -1,4 +1,19 @@
 const { contextBridge, ipcRenderer } = require('electron')
+if (process.isMainFrame && process.platform === 'win32' && location.protocol === 'gallery:' &&
+    location.host === 'app' && location.pathname === '/WinUIonWeb/') {
+  if (!location.search && !window.opener) contextBridge.exposeInMainWorld('winUIOnWebInkPen', Object.freeze({
+    Begin: (stroke, tool) => ipcRenderer.send('gallery:ink-pen-begin', stroke, tool),
+    End: stroke => ipcRenderer.send('gallery:ink-pen-end', stroke),
+  }))
+  contextBridge.exposeInMainWorld('winUIOnWebSystemAccent', Object.freeze({
+    Subscribe(callback) {
+      const listener = (_event, color) => callback(color)
+      ipcRenderer.on('gallery:system-accent-changed', listener)
+      return () => ipcRenderer.removeListener('gallery:system-accent-changed', listener)
+    }
+  }))
+}
+
 
 if (process.isMainFrame) {
   if (!process.argv.includes('--gallery-sample-caption') && !window.opener && location.protocol === 'gallery:' &&
