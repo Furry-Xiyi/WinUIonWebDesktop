@@ -140,7 +140,7 @@ else {
       if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
       const target = assetPath(renderer, request.url)
       if (!target) return new Response(null, { status: 404 })
-      if (delayedHeroReady && /(?:^|[\\/])GalleryHeaderImage-[^\\/]+\.png$/i.test(target)) {
+      if (delayedHeroReady && /(?:^|[\\/])AppIcon-192-[^\\/]+\.png$/i.test(target)) {
         slowHeroRequested = true
         await delayedHeroReady
       }
@@ -375,22 +375,39 @@ async function verifyWaitingForHomeArtwork() {
   }
   const window = await find(() => slowHeroRequested && windows.values().next().value)
   const contents = window.webContents
-  await find(() => contents.executeJavaScript("Boolean(document.querySelector('.home-header-image[data-image-load-state=pending]'))"))
+  await find(() => contents.executeJavaScript("Boolean(document.querySelector('.home-header-project-icon[data-image-load-state=pending]'))"))
   // The actual route and image control are already mounted. A readiness
   // signal from Suspense alone would have exposed the incomplete frame.
   await new Promise(resolve => setTimeout(resolve, 240))
   const splash = startupScreens.get(window)
-  const status = await contents.executeJavaScript("document.querySelector('.home-header-image')?.dataset.imageLoadState")
+  const status = await contents.executeJavaScript("document.querySelector('.home-header-project-icon')?.dataset.imageLoadState")
   if (!splash || splash.notified || splash.backingReady || status !== 'pending' || window.getBackgroundColor() === '#00000000') {
     throw new Error('Splash released before its bundled home artwork finished')
   }
-  console.log('Gallery startup: mounted home held opaque while its bundled hero image was blocked.')
+  console.log('Gallery startup: mounted home held opaque while its bundled project icon was blocked.')
 }
 async function verifyStartupScreen(window, startupAtHome) {
   const splash = startupScreens.get(window)
   if (!splash || !window.contentView.children.includes(splash.view)) throw new Error('Missing startup cover')
   await splash.loaded
   const contents = splash.view.webContents
+  if (usesWebCaption) {
+    const captions = await contents.executeJavaScript(
+      '[...document.querySelectorAll(".caption button")].map(el => [el.dataset.caption, el.getBoundingClientRect().width, el.getBoundingClientRect().height])')
+    if (JSON.stringify(captions) !== JSON.stringify([['minimize', 46, 46], ['maximize', 46, 46], ['close', 46, 46]])) {
+      throw new Error('Missing or clipped startup caption buttons')
+    }
+    for (const maximizing of [true, false]) {
+      await contents.executeJavaScript('document.querySelector(".caption [data-caption=maximize]").click()')
+      const deadline = Date.now() + 1500
+      for (;;) {
+        const updated = await contents.executeJavaScript('document.querySelector(".caption [data-caption=maximize]").hasAttribute("data-maximized")')
+        if (window.isMaximized() === maximizing && updated === maximizing) break
+        if (Date.now() > deadline) throw new Error('Startup caption did not toggle the native maximize state')
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
+  }
   if (window.getBackgroundColor() === '#00000000') throw new Error('Native startup background was transparent before Gallery readiness')
   const probe = await contents.executeJavaScript("({ color: getComputedStyle(document.body).backgroundColor, logo: document.querySelector('img').naturalWidth, failed: !document.querySelector('p').hidden })")
   if (!/^rgb\(/.test(probe.color) || !probe.logo || probe.failed) throw new Error('Startup cover is not opaque with its logo: ' + JSON.stringify(probe))
@@ -415,7 +432,7 @@ async function verifyStartupScreen(window, startupAtHome) {
   await waitFor(() => splash.notified)
   const rootSelector = startupAtHome ? '.gallery-home-scroll' : '.app-notification-page'
   if (checkSlowStartup && startupAtHome) {
-    const painted = await window.webContents.executeJavaScript("Boolean(document.querySelector('.home-header-image[data-image-load-state=ready] img')?.naturalWidth)")
+    const painted = await window.webContents.executeJavaScript("Boolean(document.querySelector('.home-header-project-icon[data-image-load-state=ready] img')?.naturalWidth)")
     if (!painted) throw new Error('Home hero was not decoded at the fade handoff')
   }
   if (!await window.webContents.executeJavaScript('Boolean(document.querySelector(' + JSON.stringify(rootSelector) + '))')) {
@@ -461,12 +478,53 @@ function fadeStartupCover() {
 function createStartupScreen(window, color, revealWindow) {
   const view = new WebContentsView({ webPreferences: {
     sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+    ...(usesWebCaption ? { preload: path.join(__dirname, 'preload.cjs'), additionalArguments: ['--gallery-startup-caption'] } : {}),
   } })
   const contents = view.webContents
+  if (usesWebCaption) {
+    // This view is loaded only from the local splash document. Keep its IPC
+    // scoped to the view, never exposing the Gallery renderer's bridge.
+    contents.on('will-navigate', event => event.preventDefault())
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    contents.ipc.on('gallery:startup-caption-action', (event, action) => {
+      if (event.senderFrame !== contents.mainFrame || window.isDestroyed()) return
+      if (action === 'minimize' && window.isMinimizable()) window.minimize()
+      else if (action === 'maximize' && window.isMaximizable()) {
+        if (window.isMaximized()) window.unmaximize()
+        else window.maximize()
+      } else if (action === 'close' && window.isClosable()) window.close()
+    })
+  }
+  const syncCaption = () => {
+    if (usesWebCaption && !window.isDestroyed() && !contents.isDestroyed()) {
+      contents.send('gallery:startup-caption-state', window.isMaximized())
+    }
+  }
+  if (usesWebCaption) {
+    window.on('maximize', syncCaption)
+    window.on('unmaximize', syncCaption)
+    contents.once('did-finish-load', syncCaption)
+  }
   const dark = nativeTheme.shouldUseDarkColors
   const highContrast = nativeTheme.shouldUseHighContrastColors
   const foreground = dark ? '#fff' : '#1a1a1a'
   const zh = app.getLocale().toLowerCase().startsWith('zh')
+  const caption = usesWebCaption ? '<div class="caption" role="group">' +
+    (zh
+      ? '<button data-caption="minimize" aria-label="最小化" title="最小化"></button><button data-caption="maximize" data-maximize="最大化" data-restore="还原" aria-label="最大化" title="最大化"></button><button data-caption="close" aria-label="关闭" title="关闭"></button>'
+      : '<button data-caption="minimize" aria-label="Minimize" title="Minimize"></button><button data-caption="maximize" data-maximize="Maximize" data-restore="Restore" aria-label="Maximize" title="Maximize"></button><button data-caption="close" aria-label="Close" title="Close"></button>') + '</div>' : ''
+  const captionCss = usesWebCaption ? '.caption{position:absolute;top:0;right:0;display:flex;height:46px;-webkit-app-region:no-drag}' +
+    '.caption button{width:46px;height:46px;display:grid;place-items:center;position:relative;padding:0;border:0;color:inherit;background:transparent}' +
+    '.caption button:hover{background:rgba(127,127,127,.18)}.caption button:active{background:rgba(127,127,127,.27)}' +
+    '.caption button[data-caption=close]:hover{background:#c42b1c;color:white}.caption button[data-caption=close]:active{background:#a32315}' +
+    '.caption button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}' +
+    '.caption button::before,.caption button::after{content:"";position:absolute;box-sizing:border-box}' +
+    '.caption [data-caption=minimize]::before{width:10px;border-top:1px solid currentColor}' +
+    '.caption [data-caption=maximize]::before{width:10px;height:10px;border:1px solid currentColor;border-radius:1px}' +
+    '.caption [data-caption=maximize][data-maximized]::before{width:8px;height:8px;transform:translate(-1px,1px)}' +
+    '.caption [data-caption=maximize][data-maximized]::after{width:8px;height:8px;border-top:1px solid;border-right:1px solid;transform:translate(1px,-1px)}' +
+    '.caption [data-caption=close]::before,.caption [data-caption=close]::after{width:13px;border-top:1px solid currentColor;transform:rotate(45deg)}' +
+    '.caption [data-caption=close]::after{transform:rotate(-45deg)}' : ''
   const icon = fs.readFileSync(path.join(__dirname, 'assets', 'AppIcon.png')).toString('base64')
   const layout = () => {
     const [width, height] = window.getContentSize()
@@ -481,10 +539,10 @@ function createStartupScreen(window, color, revealWindow) {
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">' +
     '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}body{will-change:opacity;background:' + color +
     ';color:' + foreground + ';font:14px system-ui;display:grid;place-items:center}' +
-    'img{width:96px;height:96px;object-fit:contain}p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
-    (highContrast ? '@media(forced-colors:active){body{will-change:opacity;background:Canvas;color:CanvasText}}' : '') + '</style>' +
+    'img{width:96px;height:96px;object-fit:contain}body>p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
+    captionCss + (highContrast ? '@media(forced-colors:active){body{will-change:opacity;background:Canvas;color:CanvasText}}' : '') + '</style>' +
     '<img draggable="false" alt="WinUI on Web Gallery" src="data:image/png;base64,' + icon + '">' +
-    '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></html>'
+    caption + '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></html>'
   )).catch(error => {
     if (!contents.isDestroyed()) console.error('Gallery splash failed to load:', error)
   })
@@ -522,6 +580,8 @@ function createStartupScreen(window, color, revealWindow) {
           if (!window.isDestroyed() && startupScreens.has(window)) {
             window.contentView.removeChildView(view)
             cleanup()
+            // Keep the covered renderer painting until its first complete frame.
+            if (!smoke && !window.webContents.isDestroyed()) window.webContents.backgroundThrottling = true
             if (window.isFocused()) window.webContents.focus()
           }
         }
@@ -532,6 +592,8 @@ function createStartupScreen(window, color, revealWindow) {
     clearTimeout(watchdog)
     startupScreens.delete(window)
     window.removeListener('resize', layout)
+    window.removeListener('maximize', syncCaption)
+    window.removeListener('unmaximize', syncCaption)
     window.webContents.removeListener('did-fail-load', failedLoad)
     window.webContents.removeListener('render-process-gone', failure)
     if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false })
@@ -560,7 +622,7 @@ function createWindow() {
     // On Windows, the Gallery draws the caption buttons and calls the host directly.
     // On other platforms Chromium keeps managing the native caption overlay.
     ...(usesWebCaption ? {} : { titleBarOverlay: supportsColoredOverlay ? captionOverlay(nativeTheme.shouldUseDarkColors) : true }),
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false, backgroundThrottling: !smoke, additionalArguments: setNativeSnapRect ? ['--gallery-native-snap'] : [] },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false, backgroundThrottling: false, additionalArguments: setNativeSnapRect ? ['--gallery-native-snap'] : [] },
   })
   syncWindowsScale(window, screen, readWindowsDpi)
   windows.add(window)

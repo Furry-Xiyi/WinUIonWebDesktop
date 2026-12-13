@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$OutputDirectory = 'release/native-badges',
   [string]$Publisher,
   [ValidateRange(0,65535)][int]$Revision = 1,
@@ -73,6 +73,7 @@ try {
       } finally { $graphics.Dispose(); $bitmap.Dispose() }
     }
   } finally { $source.Dispose() }
+  $identity='28AE62C8.FurryXiyi.WinUIonWebGallery'
   $version="$($meta.version).$Revision"
   $publisherXml=[Security.SecurityElement]::Escape($Publisher)
   $manifest=@"
@@ -83,8 +84,8 @@ try {
  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
  IgnorableNamespaces="uap desktop com rescap">
- <Identity Name="FurryXiyi.WinUIonWebGallery" Publisher="$publisherXml" Version="$version" ProcessorArchitecture="$Arch" />
- <Properties><DisplayName>ms-resource:AppDisplayName</DisplayName><PublisherDisplayName>Furry-Xiyi</PublisherDisplayName><Logo>assets\Logo50.png</Logo></Properties>
+ <Identity Name="$identity" Publisher="$publisherXml" Version="$version" ProcessorArchitecture="$Arch" />
+ <Properties><DisplayName>ms-resource:AppDisplayName</DisplayName><PublisherDisplayName>惜忆想睡觉</PublisherDisplayName><Logo>assets\Logo50.png</Logo></Properties>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
  <Resources><Resource Language="en-US"/><Resource Language="zh-CN"/></Resources>
  <Applications><Application Id="Gallery" Executable="$exe" EntryPoint="Windows.FullTrustApplication">
@@ -111,7 +112,7 @@ try {
   [xml]$cfg = Get-Content -LiteralPath $resourceConfig -Raw
   foreach ($node in @($cfg.SelectNodes('/resources/packaging'))) { [void]$node.ParentNode.RemoveChild($node) }
   $cfg.Save($resourceConfig)
-  & $makePri new /pr (Join-Path $root 'assets/msix-strings') /cf $resourceConfig /in FurryXiyi.WinUIonWebGallery /of (Join-Path $stage 'resources.pri') /o
+  & $makePri new /pr (Join-Path $root 'assets/msix-strings') /cf $resourceConfig /in $identity /of (Join-Path $stage 'resources.pri') /o
   if ($LASTEXITCODE) { throw 'MakePri localization failed.' }
   $map=Join-Path $stage 'mapping.txt'
   [IO.File]::WriteAllText((Join-Path $stage 'AppxManifest.xml'),$manifest,[Text.UTF8Encoding]::new($false))

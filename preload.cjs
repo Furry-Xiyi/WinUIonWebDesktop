@@ -15,7 +15,21 @@ if (process.isMainFrame && process.platform === 'win32' && location.protocol ===
 }
 
 
-if (process.isMainFrame) {
+if (process.isMainFrame && process.argv.includes('--gallery-startup-caption') && location.protocol === 'data:') {
+  document.addEventListener('DOMContentLoaded', () => {
+    for (const button of document.querySelectorAll('button[data-caption]')) {
+      button.addEventListener('click', () => ipcRenderer.send('gallery:startup-caption-action', button.dataset.caption))
+    }
+  }, { once: true })
+  ipcRenderer.on('gallery:startup-caption-state', (_, maximized) => {
+    const button = document.querySelector('[data-caption="maximize"]')
+    if (!button) return
+    button.toggleAttribute('data-maximized', maximized === true)
+    const label = maximized ? button.dataset.restore : button.dataset.maximize
+    button.setAttribute('aria-label', label)
+    button.title = label
+  })
+} else if (process.isMainFrame) {
   if (!process.argv.includes('--gallery-sample-caption') && !window.opener && location.protocol === 'gallery:' &&
       location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search) {
     contextBridge.exposeInMainWorld('galleryDesktopStartup', Object.freeze({
