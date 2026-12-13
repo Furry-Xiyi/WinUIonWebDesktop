@@ -15,21 +15,45 @@ if (process.isMainFrame && process.platform === 'win32' && location.protocol ===
 }
 
 
-if (process.isMainFrame && process.argv.includes('--gallery-startup-caption') && location.protocol === 'data:') {
-  document.addEventListener('DOMContentLoaded', () => {
-    for (const button of document.querySelectorAll('button[data-caption]')) {
-      button.addEventListener('click', () => ipcRenderer.send('gallery:startup-caption-action', button.dataset.caption))
+if (process.isMainFrame) {
+  if (process.platform === 'win32' && location.protocol === 'gallery:' &&
+      location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search && !window.opener) {
+    let startupCaptionRevision = 0
+    const applyStartupCaption = maximized => {
+      const button = document.querySelector('#gallery-startup [data-caption="maximize"]')
+      if (!button) return
+      button.toggleAttribute('data-maximized', maximized === true)
+      const label = maximized ? button.dataset.restore : button.dataset.maximize
+      button.setAttribute('aria-label', label)
+      button.title = label
     }
-  }, { once: true })
-  ipcRenderer.on('gallery:startup-caption-state', (_, maximized) => {
-    const button = document.querySelector('[data-caption="maximize"]')
-    if (!button) return
-    button.toggleAttribute('data-maximized', maximized === true)
-    const label = maximized ? button.dataset.restore : button.dataset.maximize
-    button.setAttribute('aria-label', label)
-    button.title = label
-  })
-} else if (process.isMainFrame) {
+    ipcRenderer.on('gallery:startup-caption-state', (_event, maximized) => {
+      ++startupCaptionRevision
+      applyStartupCaption(maximized)
+    })
+    document.addEventListener('DOMContentLoaded', async () => {
+      const revision = startupCaptionRevision
+      const current = await ipcRenderer.invoke('gallery:window-control', 'is-maximized').catch(() => false)
+      if (revision === startupCaptionRevision) applyStartupCaption(current)
+    }, { once: true })
+    document.addEventListener('click', async event => {
+      const button = event.target.closest?.('#gallery-startup button[data-caption]')
+      if (!button) return
+      const action = button.dataset.caption === 'maximize' ? 'toggle-maximize' : button.dataset.caption
+      const expected = !button.hasAttribute('data-maximized')
+      const revision = ++startupCaptionRevision
+      const accepted = await ipcRenderer.invoke('gallery:window-control', action).catch(() => false)
+      if (!accepted || action !== 'toggle-maximize') return
+      // Some Windows maximizations settle after IPC returns; the native event
+      // wins, with a bounded check in case the window manager omits it.
+      for (let i = 0; i < 24 && button.isConnected && revision === startupCaptionRevision; i++) {
+        const value = await ipcRenderer.invoke('gallery:window-control', 'is-maximized').catch(() => undefined)
+        if (revision !== startupCaptionRevision) break
+        if (value === expected) { applyStartupCaption(value); break }
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    })
+  }
   if (!process.argv.includes('--gallery-sample-caption') && !window.opener && location.protocol === 'gallery:' &&
       location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search) {
     contextBridge.exposeInMainWorld('galleryDesktopStartup', Object.freeze({

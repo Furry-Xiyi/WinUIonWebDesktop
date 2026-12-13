@@ -2,7 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { release: osRelease } = require('node:os')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, WebContentsView, ipcMain, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
+const { app, BrowserWindow, ipcMain, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
 const { APP_URL, appRoute, sampleDocument, samplePopup, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
 const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
 const readWindowsDpi = loadWindowsDpi()
@@ -148,12 +148,17 @@ else {
         if (!target.endsWith(path.sep + 'index.html')) return response
         const headers = new Headers(response.headers)
         headers.set('Content-Security-Policy', INDEX_CSP)
-        if (process.platform === 'win32' && request.method === 'GET' && response.ok) {
-          // The desktop host already normalizes Windows text scale against monitor DPI.
-          let html = (await response.text()).replace(/<meta\s+name="text-scale"\s+content="scale"\s*\/?>/i, '<meta name="text-scale" content="legacy">')
-          if (nativeMica) html = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
-          const accent = readSystemAccent()
-          if (accent) html = html.replace(/<html\b/i, `<html data-gallery-system-accent='${JSON.stringify(accent)}'`)
+        if (request.method === 'GET' && response.ok) {
+          let html = await response.text()
+          if (process.platform === 'win32') {
+            // The desktop host already normalizes Windows text scale against monitor DPI.
+            html = html.replace(/<meta\s+name="text-scale"\s+content="scale"\s*\/?>/i, '<meta name="text-scale" content="legacy">')
+            if (nativeMica) html = html.replace(/<html\b/i, '<html data-gallery-desktop-backdrop="mica"')
+            const accent = readSystemAccent()
+            if (accent) html = html.replace(/<html\b/i, `<html data-gallery-system-accent='${JSON.stringify(accent)}'`)
+          }
+          const url = new URL(request.url)
+          if (url.pathname === new URL(APP_URL).pathname && !url.search) html = injectStartupCover(html)
           headers.delete('content-length')
           return new Response(html, { status: response.status, headers })
         }
@@ -340,7 +345,12 @@ function connectWindowCaption(window, isCurrentDocument) {
         window.webContents.send('gallery:caption-state-changed')
       }
     }
-    for (const name of ['maximize', 'unmaximize', 'restore']) window.on(name, sendCaptionState)
+    for (const name of ['maximize', 'unmaximize', 'restore']) window.on(name, () => {
+      sendCaptionState()
+      if (startupScreens.has(window) && !window.isDestroyed() && !window.webContents.isDestroyed() && isCurrentDocument(window.webContents.getURL())) {
+        window.webContents.send('gallery:startup-caption-state', name === 'maximize' || (name === 'restore' && window.isMaximized()))
+      }
+    })
     if (setNativeSnapRect) {
       window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
         if (!mainFrame || inPlace) return
@@ -388,40 +398,43 @@ async function verifyWaitingForHomeArtwork() {
 }
 async function verifyStartupScreen(window, startupAtHome) {
   const splash = startupScreens.get(window)
-  if (!splash || !window.contentView.children.includes(splash.view)) throw new Error('Missing startup cover')
-  await splash.loaded
-  const contents = splash.view.webContents
+  const contents = window.webContents
+  if (!splash || !await contents.executeJavaScript("!!document.getElementById('gallery-startup')")) {
+    throw new Error('Missing in-document startup cover')
+  }
   if (usesWebCaption) {
     const captions = await contents.executeJavaScript(
-      '[...document.querySelectorAll(".caption button")].map(el => [el.dataset.caption, el.getBoundingClientRect().width, el.getBoundingClientRect().height])')
+      '[...document.querySelectorAll("#gallery-startup .caption button")].map(el => [el.dataset.caption, el.getBoundingClientRect().width, el.getBoundingClientRect().height])')
     if (JSON.stringify(captions) !== JSON.stringify([['minimize', 46, 46], ['maximize', 46, 46], ['close', 46, 46]])) {
       throw new Error('Missing or clipped startup caption buttons')
     }
+    // Exercise an actual shown native window, but keep smoke runs unfocused and transparent.
+    if (!window.isVisible()) window.showInactive()
     for (const maximizing of [true, false]) {
-      await contents.executeJavaScript('document.querySelector(".caption [data-caption=maximize]").click()')
-      const deadline = Date.now() + 1500
+      await contents.executeJavaScript('document.querySelector("#gallery-startup .caption [data-caption=maximize]").click()')
+      const deadline = Date.now() + 8000
       for (;;) {
-        const updated = await contents.executeJavaScript('document.querySelector(".caption [data-caption=maximize]").hasAttribute("data-maximized")')
+        const updated = await contents.executeJavaScript('document.querySelector("#gallery-startup .caption [data-caption=maximize]").hasAttribute("data-maximized")')
         if (window.isMaximized() === maximizing && updated === maximizing) break
-        if (Date.now() > deadline) throw new Error('Startup caption did not toggle the native maximize state')
+        if (Date.now() > deadline) throw new Error('Startup caption did not toggle native maximize: target=' + maximizing + ' native=' + window.isMaximized() + ' glyph=' + updated)
         await new Promise(resolve => setTimeout(resolve, 25))
       }
     }
   }
   if (window.getBackgroundColor() === '#00000000') throw new Error('Native startup background was transparent before Gallery readiness')
-  const probe = await contents.executeJavaScript("({ color: getComputedStyle(document.body).backgroundColor, logo: document.querySelector('img').naturalWidth, failed: !document.querySelector('p').hidden })")
-  if (!/^rgb\(/.test(probe.color) || !probe.logo || probe.failed) throw new Error('Startup cover is not opaque with its logo: ' + JSON.stringify(probe))
-  const original = window.getBounds()
-  const checkBounds = () => {
-    const [width, height] = window.getContentSize()
-    const bounds = splash.view.getBounds()
-    if (bounds.x || bounds.y || bounds.width !== width || bounds.height !== height) throw new Error('Splash does not cover the Gallery')
+  const probe = () => contents.executeJavaScript("(() => { const mask = document.getElementById('gallery-startup'); const box=mask.getBoundingClientRect(); return { color: getComputedStyle(mask).backgroundColor, logo: mask.querySelector('img').naturalWidth, failed: !mask.querySelector('p').hidden, fills: box.left===0 && box.top===0 && Math.abs(box.width-innerWidth)<1 && Math.abs(box.height-innerHeight)<1, inert: getComputedStyle(document.getElementById('app')).interactivity === 'inert' }; })()")
+  async function checkCover() {
+    const info = await probe()
+    if (!/^rgb\(/.test(info.color) || !info.logo || info.failed || !info.fills || !info.inert) {
+      throw new Error('Startup cover does not fully cover the inactive Gallery: ' + JSON.stringify(info))
+    }
   }
-  checkBounds()
+  const original = window.getBounds()
+  await checkCover()
   window.setSize(645, 700)
-  checkBounds()
+  await checkCover()
   window.setBounds(original)
-  checkBounds()
+  await checkCover()
   const deadline = Date.now() + 15000
   async function waitFor(predicate) {
     while (!predicate()) {
@@ -438,11 +451,12 @@ async function verifyStartupScreen(window, startupAtHome) {
   if (!await window.webContents.executeJavaScript('Boolean(document.querySelector(' + JSON.stringify(rootSelector) + '))')) {
     throw new Error('Startup announced readiness before the initial sample mounted')
   }
-  if (!window.contentView.children.includes(splash.view)) throw new Error('Splash was uncovered while startup was held')
+  await checkCover()
   splash.holding = false
   await splash.ready()
-  await waitFor(() => contents.isDestroyed())
-  if (window.contentView.children.includes(splash.view)) throw new Error('Startup view was not detached')
+  if (!await contents.executeJavaScript("!document.getElementById('gallery-startup')")) {
+    throw new Error('Startup cover did not release the document')
+  }
   const fade = splash.fade
   if (!fade || fade.end !== 0 || (process.argv.includes('--gallery-smoke-startup-reduced') && !fade.reduced) || (!fade.reduced && (fade.duration !== 167 || fade.timing !== 'linear' || fade.elapsed < 160 || !(fade.mid > 0 && fade.mid < 1)))) {
     throw new Error('Startup did not complete the expected opacity transition: ' + JSON.stringify(fade))
@@ -450,7 +464,8 @@ async function verifyStartupScreen(window, startupAtHome) {
   console.log('Gallery startup: opaque until ready, 167 ms WinJS fade (or reduced-motion skip), final overlay removal passed.', JSON.stringify(fade))
 }
 function fadeStartupCover() {
-  const cover = document.body
+  const cover = document.getElementById('gallery-startup')
+  if (!cover) return null
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
   const duration = 167
   const timing = 'linear'
@@ -475,38 +490,11 @@ function fadeStartupCover() {
     step()
   })
 }
-function createStartupScreen(window, color, revealWindow) {
-  const view = new WebContentsView({ webPreferences: {
-    sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
-    ...(usesWebCaption ? { preload: path.join(__dirname, 'preload.cjs'), additionalArguments: ['--gallery-startup-caption'] } : {}),
-  } })
-  const contents = view.webContents
-  if (usesWebCaption) {
-    // This view is loaded only from the local splash document. Keep its IPC
-    // scoped to the view, never exposing the Gallery renderer's bridge.
-    contents.on('will-navigate', event => event.preventDefault())
-    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    contents.ipc.on('gallery:startup-caption-action', (event, action) => {
-      if (event.senderFrame !== contents.mainFrame || window.isDestroyed()) return
-      if (action === 'minimize' && window.isMinimizable()) window.minimize()
-      else if (action === 'maximize' && window.isMaximizable()) {
-        if (window.isMaximized()) window.unmaximize()
-        else window.maximize()
-      } else if (action === 'close' && window.isClosable()) window.close()
-    })
-  }
-  const syncCaption = () => {
-    if (usesWebCaption && !window.isDestroyed() && !contents.isDestroyed()) {
-      contents.send('gallery:startup-caption-state', window.isMaximized())
-    }
-  }
-  if (usesWebCaption) {
-    window.on('maximize', syncCaption)
-    window.on('unmaximize', syncCaption)
-    contents.once('did-finish-load', syncCaption)
-  }
+let startupIcon
+function injectStartupCover(html) {
+  startupIcon ??= fs.readFileSync(path.join(__dirname, 'assets', 'AppIcon.png')).toString('base64')
+  const color = nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3'
   const dark = nativeTheme.shouldUseDarkColors
-  const highContrast = nativeTheme.shouldUseHighContrastColors
   const foreground = dark ? '#fff' : '#1a1a1a'
   const zh = app.getLocale().toLowerCase().startsWith('zh')
   const caption = usesWebCaption ? '<div class="caption" role="group">' +
@@ -525,93 +513,81 @@ function createStartupScreen(window, color, revealWindow) {
     '.caption [data-caption=maximize][data-maximized]::after{width:8px;height:8px;border-top:1px solid;border-right:1px solid;transform:translate(1px,-1px)}' +
     '.caption [data-caption=close]::before,.caption [data-caption=close]::after{width:13px;border-top:1px solid currentColor;transform:rotate(45deg)}' +
     '.caption [data-caption=close]::after{transform:rotate(-45deg)}' : ''
-  const icon = fs.readFileSync(path.join(__dirname, 'assets', 'AppIcon.png')).toString('base64')
-  const layout = () => {
-    const [width, height] = window.getContentSize()
-    view.setBounds({ x: 0, y: 0, width, height })
+  const css = 'body:has(>#gallery-startup)>:not(#gallery-startup){interactivity:inert}' +
+    '#gallery-startup{position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;' +
+    'overflow:hidden;background:' + color + ';color:' + foreground +
+    ';font:14px system-ui}' +
+    '#gallery-startup>img{width:96px;height:96px;object-fit:contain}' +
+    '#gallery-startup>p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
+    captionCss.replaceAll('.caption', '#gallery-startup .caption') +
+    '@media(forced-colors:active){#gallery-startup{background:Canvas;color:CanvasText}}'
+  const cover = '<div id="gallery-startup" aria-label="' + (zh ? '正在启动示例库' : 'Starting Gallery') + '">' +
+    '<img draggable="false" alt="" src="data:image/png;base64,' + startupIcon + '">' + caption +
+    '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></div>'
+  return html.replace(/<\/head>/i, '<style>' + css + '</style>$&')
+    .replace(/<body(?:\s[^>]*)?>/i, tag => tag + cover)
+}
+
+function createStartupScreen(window, color, revealWindow, holdForTest) {
+  const contents = window.webContents
+  contents.backgroundThrottling = false
+  const failure = () => {
+    if (!contents.isDestroyed()) void contents.executeJavaScript(
+      "const status = document.querySelector('#gallery-startup > p'); if (status) status.hidden = false;"
+    ).catch(() => {})
   }
-  view.setBackgroundColor(color)
-  window.contentView.addChildView(view)
-  layout()
-  window.on('resize', layout)
-  const loaded = contents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
-    '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><meta charset="utf-8">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">' +
-    '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}body{will-change:opacity;background:' + color +
-    ';color:' + foreground + ';font:14px system-ui;display:grid;place-items:center}' +
-    'img{width:96px;height:96px;object-fit:contain}body>p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
-    captionCss + (highContrast ? '@media(forced-colors:active){body{will-change:opacity;background:Canvas;color:CanvasText}}' : '') + '</style>' +
-    '<img draggable="false" alt="WinUI on Web Gallery" src="data:image/png;base64,' + icon + '">' +
-    caption + '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></html>'
-  )).catch(error => {
-    if (!contents.isDestroyed()) console.error('Gallery splash failed to load:', error)
-  })
-  // Keep the view opaque through the Gallery's first completed layout. Never use
-  // did-finish-load as the ready signal: the initial Vue route still loads asynchronously.
-  const failure = () => void loaded.then(() => {
-    if (!contents.isDestroyed()) void contents.executeJavaScript("document.querySelector('p').hidden = false").catch(() => {})
-  })
   const watchdog = setTimeout(failure, 30000)
   watchdog.unref()
   const state = {
-    view, loaded, material: 'mica', notified: false, holding: smoke && process.argv.includes('--gallery-smoke-startup'),
-    handoff: null, fade: null, backingReady: false,
+    material: 'mica', notified: false, holding: holdForTest,
+    handoff: null, fade: null, backingReady: false, navigated: false, dispose: cleanup,
     ready() {
       state.notified = true
       if (state.holding) return
-      return state.handoff ??= loaded.then(async () => {
-        if (window.isDestroyed() || !startupScreens.has(window)) return
+      return state.handoff ??= (async () => {
+        if (window.isDestroyed() || startupScreens.get(window) !== state) return
         clearTimeout(watchdog)
         state.backingReady = true
         try {
           if (nativeMica) {
             window.setBackgroundColor('#00000000')
             window.setBackgroundMaterial(state.material)
-          } else window.setBackgroundColor('#202020')
+          } else window.setBackgroundColor(color)
           revealWindow()
-          // The cover's body is still solid. Only its backing surface becomes
-          // transparent so the ready Gallery is visible through the fading body.
-          view.setBackgroundColor('#00000000')
-          // WinJS.UI.Animation.fadeOut uses a zero-delay, 167 ms linear fade.
           state.fade = await contents.executeJavaScript('(' + fadeStartupCover.toString() + ')()')
         } catch (error) {
           if (!window.isDestroyed() && !contents.isDestroyed()) console.warn('Gallery startup fade skipped:', error.message)
         } finally {
-          if (!window.isDestroyed() && startupScreens.has(window)) {
-            window.contentView.removeChildView(view)
-            cleanup()
-            // Keep the covered renderer painting until its first complete frame.
-            if (!smoke && !window.webContents.isDestroyed()) window.webContents.backgroundThrottling = true
-            if (window.isFocused()) window.webContents.focus()
+          if (!window.isDestroyed() && !contents.isDestroyed() && startupScreens.get(window) === state) {
+            try { await contents.executeJavaScript(
+              "document.getElementById('gallery-startup')?.remove();"
+            ) } catch {}
+            if (!window.isDestroyed() && !contents.isDestroyed() && startupScreens.get(window) === state) {
+              cleanup()
+              if (!smoke) contents.backgroundThrottling = true
+              if (window.isFocused()) contents.focus()
+            }
           }
         }
-      })
+      })()
     },
   }
   function cleanup() {
     clearTimeout(watchdog)
-    startupScreens.delete(window)
-    window.removeListener('resize', layout)
-    window.removeListener('maximize', syncCaption)
-    window.removeListener('unmaximize', syncCaption)
-    window.webContents.removeListener('did-fail-load', failedLoad)
-    window.webContents.removeListener('render-process-gone', failure)
-    if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false })
+    if (startupScreens.get(window) === state) startupScreens.delete(window)
+    contents.removeListener('did-fail-load', failedLoad)
+    contents.removeListener('render-process-gone', failure)
+    window.removeListener('closed', cleanup)
   }
   function failedLoad(_event, code, _description, _url, isMainFrame) {
-    if (isMainFrame && code !== -3) failure()
+    if (isMainFrame && code !== -3) { revealWindow(); failure() }
   }
   startupScreens.set(window, state)
-  window.webContents.on('did-fail-load', failedLoad)
-  window.webContents.on('render-process-gone', failure)
-  window.once('close', function onClose() {
-    if (startupScreens.has(window)) {
-      window.contentView.removeChildView(view)
-      cleanup()
-    }
-  })
-  void loaded.then(() => { if (!window.isDestroyed()) revealWindow() })
+  contents.on('did-fail-load', failedLoad)
+  contents.on('render-process-gone', failure)
+  window.once('closed', cleanup)
 }
+
 function createWindow() {
   const startupColor = nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3'
   const window = new BrowserWindow({
@@ -630,13 +606,28 @@ function createWindow() {
   connectWindowCaption(window, trust)
   window.on('closed', () => windows.delete(window))
   let presented = false
-  createStartupScreen(window, startupColor, () => {
+  const revealWindow = () => {
     if (presented || smoke) return
     presented = true
     window.show()
     if (debug && process.argv.includes('--gallery-devtools') && windows.size === 1) window.webContents.openDevTools({ mode: 'detach' })
-  })
+  }
   const contents = window.webContents
+  createStartupScreen(window, startupColor, revealWindow, smoke && process.argv.includes('--gallery-smoke-startup'))
+  window.once('ready-to-show', revealWindow)
+  contents.on('did-start-navigation', (_event, url, isSameDocument, isMainFrame) => {
+    if (!isMainFrame || isSameDocument || !trust(url)) return
+    const current = startupScreens.get(window)
+    if (current && !current.navigated) {
+      current.navigated = true
+      return
+    }
+    current?.dispose()
+    if (nativeMica) window.setBackgroundMaterial('none')
+    window.setBackgroundColor(startupColor)
+    createStartupScreen(window, startupColor, revealWindow, false)
+    startupScreens.get(window).navigated = true
+  })
   contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
     if (isMainFrame && appRoute(url)?.split('?')[0] !== '#/systembackdropelement') desktopAcrylic?.clearRegion(window)
   })
