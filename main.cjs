@@ -1093,22 +1093,45 @@ function registerIpc() {
     JumpList: process.platform === 'win32' && app.isPackaged,
   }))
   if (usesWebCaption) {
-    const postSystemMenu = require('koffi').load('user32.dll')
-      .func('bool __stdcall PostMessageW(void *hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam)')
-    ipcMain.on('gallery:window-system-menu', (event, anchor) => {
-      if (!captionSenderIsTrusted(event)) return
+    const user32 = require('koffi').load('user32.dll')
+    const systemMenu = user32.func('void * __stdcall GetSystemMenu(void *hwnd, int revert)')
+    const trackMenu = user32.func('uint32_t __stdcall TrackPopupMenuEx(void *menu, uint32_t flags, int x, int y, void *hwnd, void *params)')
+    const enableItem = user32.func('uint32_t __stdcall EnableMenuItem(void *menu, uint32_t item, uint32_t flags)')
+    const systemMetrics = user32.func('int __stdcall GetSystemMetrics(int index)')
+    const postMessage = user32.func('bool __stdcall PostMessageW(void *hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam)')
+    ipcMain.handle('gallery:window-system-menu', (event, icon) => {
+      if (!captionSenderIsTrusted(event)) return false
       const win = BrowserWindow.fromWebContents(event.sender)
-      if (!win || win.isDestroyed() || !win.isFocused()) return
+      if (!win || win.isDestroyed() || !win.isFocused() || win.isFullScreen()) return false
       const zoom = win.webContents.getZoomFactor()
       const bounds = win.getContentBounds()
-      const x = Math.round(anchor?.x * zoom)
-      const y = Math.round(anchor?.y * zoom)
-      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x >= bounds.width || y < 0 || y > 128) return
+      if (!icon || ![icon.X, icon.Y, icon.Width, icon.Height].every(Number.isFinite)
+        || icon.Width <= 0 || icon.Height <= 0 || icon.Width > 128 || icon.Height > 128) return false
+      const x = Math.round(icon.X * zoom)
+      const y = Math.round((icon.Y + icon.Height) * zoom)
+      if (x < 0 || x >= bounds.width || icon.Y < 0 || y > 128) return false
       const point = screen.dipToScreenPoint({ x: bounds.x + x, y: bounds.y + y })
-      const coords = (point.x & 0xffff) | ((point.y & 0xffff) << 16)
       const raw = win.getNativeWindowHandle()
       const hwnd = raw.length === 8 ? raw.readBigUInt64LE() : BigInt(raw.readUInt32LE())
-      postSystemMenu(hwnd, 0x0112, 0xf090, coords) // WM_SYSCOMMAND / SC_MOUSEMENU
+      const menu = systemMenu(hwnd, 0)
+      if (!menu) return false
+      // Chromium's hidden non-client caption may ignore SC_MOUSEMENU. Track
+      // the HWND's own menu explicitly and route the chosen system command.
+      const maximized = win.isMaximized()
+      for (const [id, enabled] of [
+        [0xf120, maximized], // Restore
+        [0xf010, !maximized && win.isMovable()],
+        [0xf000, !maximized && win.isResizable()],
+        [0xf020, win.isMinimizable()],
+        [0xf030, !maximized && win.isMaximizable()],
+        [0xf060, win.isClosable()],
+      ]) enableItem(menu, id, enabled ? 0 : 1) // MF_BYCOMMAND with MF_ENABLED/MF_GRAYED
+      // Keep menu tracking on the native owner thread; TPM_RETURNCMD avoids
+      // receiving a WM_COMMAND for an item that expects WM_SYSCOMMAND.
+      const horizontalAlignment = systemMetrics(40) ? 0x0008 : 0 // SM_MENUDROPALIGNMENT
+      const command = trackMenu(menu, 0x0100 | 0x0080 | 0x0002 | horizontalAlignment, point.x, point.y, hwnd, null)
+      if (command && !win.isDestroyed()) postMessage(hwnd, 0x0112, command, 0)
+      return true
     })
   }
   ipcMain.handle('gallery:caption-theme', (event, dark) => {

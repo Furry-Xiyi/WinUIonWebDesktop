@@ -67,28 +67,6 @@ if (process.isMainFrame) {
       ipcRenderer.on(channel, listener)
       return () => { ipcRenderer.removeListener(channel, listener) }
     }
-    const titleBarIconSelector = '.win-titlebar .win-titlebar-icon'
-    function wireSystemMenuIcons() {
-      for (const icon of document.querySelectorAll(titleBarIconSelector)) {
-        if (icon.hasAttribute('data-native-system-menu')) continue
-        icon.setAttribute('data-native-system-menu', '')
-        icon.setAttribute('aria-haspopup', 'menu')
-        icon.style.setProperty('-webkit-app-region', 'no-drag')
-        const open = event => {
-          if (!event.isTrusted) return
-          event.preventDefault()
-          event.stopPropagation()
-          const { left, bottom } = icon.getBoundingClientRect()
-          ipcRenderer.send('gallery:window-system-menu', { x: left, y: bottom })
-        }
-        icon.addEventListener('click', open)
-        icon.addEventListener('contextmenu', open)
-      }
-    }
-    document.addEventListener('DOMContentLoaded', () => {
-      wireSystemMenuIcons()
-      new MutationObserver(wireSystemMenuIcons).observe(document.body, { childList: true, subtree: true })
-    }, { once: true })
     let captionEnabled = false
     let lastRect = ''
     let observedButton
@@ -125,6 +103,7 @@ if (process.isMainFrame) {
         ToggleMaximize: async () => { await action('toggle-maximize') },
         Close: async () => { await action('close') },
         IsMaximized: () => action('is-maximized'),
+        ShowSystemMenu: icon => ipcRenderer.invoke('gallery:window-system-menu', icon),
         ...(nativeSnap ? {
           SetCaptionButtonHitTestMode: async mode => {
             const accepted = await ipcRenderer.invoke('gallery:snap-caption-mode', mode)
