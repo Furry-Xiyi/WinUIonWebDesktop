@@ -1,4 +1,23 @@
 const { contextBridge, ipcRenderer } = require('electron')
+if (process.isMainFrame && (process.platform === 'darwin' || process.platform === 'linux') &&
+    location.protocol === 'gallery:' && location.host === 'app' && location.pathname === '/WinUIonWeb/') {
+  const isSample = new URLSearchParams(location.search).get('systemBackdropSampleKind') === 'SystemBackdrops'
+  if (isSample || !location.search && !window.opener) contextBridge.exposeInMainWorld('winUIOnWebMicaWallpaper', Object.freeze({
+    Read: (theme, revision) => ipcRenderer.invoke('gallery:mica-wallpaper', theme, revision),
+    SupportsAcrylic: () => ipcRenderer.invoke('gallery:desktop-acrylic-supported'),
+    ApplyAcrylic: (kind, theme, active) => ipcRenderer.invoke('gallery:desktop-acrylic-apply', kind, theme, active),
+    SubscribeGeometry(callback) {
+      const listener = (_event, geometry) => callback(geometry)
+      ipcRenderer.on('gallery:mica-position', listener)
+      return () => ipcRenderer.removeListener('gallery:mica-position', listener)
+    },
+    Subscribe(callback) {
+      const listener = () => callback()
+      ipcRenderer.on('gallery:mica-geometry', listener)
+      return () => ipcRenderer.removeListener('gallery:mica-geometry', listener)
+    },
+  }))
+}
 if (process.isMainFrame && process.platform === 'win32' && location.protocol === 'gallery:' &&
     location.host === 'app' && location.pathname === '/WinUIonWeb/') {
   if (!location.search && !window.opener) contextBridge.exposeInMainWorld('winUIOnWebInkPen', Object.freeze({
@@ -16,8 +35,130 @@ if (process.isMainFrame && process.platform === 'win32' && location.protocol ===
 
 
 if (process.isMainFrame) {
-  if (process.platform === 'win32' && location.protocol === 'gallery:' &&
+  if ((process.platform === 'win32' || process.platform === 'linux') && location.protocol === 'gallery:' &&
       location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search && !window.opener) {
+    if (process.platform === 'linux') {
+      const appearance = matchMedia('(prefers-color-scheme: dark)')
+      const syncAppearance = () => ipcRenderer.send('gallery:startup-system-theme', appearance.matches)
+      syncAppearance()
+      document.addEventListener('DOMContentLoaded', syncAppearance, { once: true })
+      appearance.addEventListener('change', syncAppearance)
+      const overlay = navigator.windowControlsOverlay
+      const refreshStartup = () => {
+        const html = document.documentElement
+        if (!html) return
+        html.toggleAttribute('data-gallery-startup-native-caption', overlay?.visible === true && overlay.getTitlebarAreaRect().height > 0)
+      }
+      if (document.documentElement) refreshStartup()
+      else {
+        const available = new MutationObserver(() => {
+          if (document.documentElement) { available.disconnect(); refreshStartup() }
+        })
+        available.observe(document, { childList: true })
+      }
+      document.addEventListener('DOMContentLoaded', refreshStartup, { once: true })
+      overlay?.addEventListener('geometrychange', refreshStartup)
+    }
+    if (process.platform === 'linux') {
+    // Native readiness includes a visible BrowserWindow and a quiet WM
+    // frame. Off-screen renderer layout is not sufficient to show the logo.
+    const initSplashCenter = async () => {
+      const cover = document.getElementById('gallery-startup')
+      if (!cover || cover.hasAttribute('data-positioned')) return
+      let requestId, lastTime = -Infinity, lastViewport
+      const reportViewport = now => {
+        if (!cover.isConnected || cover.hasAttribute('data-ready')) return
+        if (now - lastTime >= 48) {
+          lastTime = now
+          const overlay = navigator.windowControlsOverlay
+          const rect = overlay?.visible ? overlay.getTitlebarAreaRect() : null
+          const viewport = { Width: innerWidth, Height: innerHeight, Dpr: devicePixelRatio, ScreenX: window.screenX, ScreenY: window.screenY, Caption: rect ? [rect.x, rect.y, rect.width, rect.height] : null }
+          const key = JSON.stringify(viewport)
+          if (lastViewport !== key) {
+            lastViewport = key
+            ipcRenderer.send('gallery:startup-viewport', viewport)
+          }
+        }
+        requestId = requestAnimationFrame(reportViewport)
+      }
+      reportViewport(performance.now())
+      const frame = await ipcRenderer.invoke('gallery:startup-center').catch(() => null)
+      cancelAnimationFrame(requestId)
+      if (!frame?.Shown || !cover.isConnected || cover.hasAttribute('data-ready')) return
+      const receivedOffset = Number.isFinite(frame.X) && Number.isFinite(frame.Y)
+      const viewport = frame.Viewport?.Dpr > 0 && frame.Viewport.Width > 0 && frame.Viewport.Height > 0 ? frame.Viewport : { Width: innerWidth, Height: innerHeight, Dpr: devicePixelRatio || 1, ScreenX: window.screenX, ScreenY: window.screenY }
+      if (viewport?.Dpr > 0 && viewport.Width > 0 && viewport.Height > 0 && receivedOffset) {
+        const initialDpr = viewport.Dpr
+        const scale = initialDpr / (frame.Zoom || 1)
+        const originKnown = frame.OriginKnown === true && Number.isFinite(viewport.ScreenX) && Number.isFinite(viewport.ScreenY)
+        // Chromium reports global screen origin in display units, but CSS
+        // positions inside the web contents also include browser zoom.
+        const originX = originKnown ? viewport.ScreenX * scale : 0
+        const originY = originKnown ? viewport.ScreenY * scale : 0
+        const targetX = originX + (frame.CenterInContent ? frame.CenterInContent.X * scale : (viewport.Width / 2 + frame.X) * initialDpr)
+        const targetY = originY + (frame.CenterInContent ? frame.CenterInContent.Y * scale : (viewport.Height / 2 + frame.Y) * initialDpr)
+        let lastX, lastY
+        const pin = () => {
+          const dpr = devicePixelRatio || initialDpr
+          const x = (targetX - (originKnown ? window.screenX * scale : 0)) / dpr
+          const y = (targetY - (originKnown ? window.screenY * scale : 0)) / dpr
+          if (x !== lastX) { lastX = x; cover.style.setProperty('--startup-anchor-x', x + 'px') }
+          if (y !== lastY) { lastY = y; cover.style.setProperty('--startup-anchor-y', y + 'px') }
+        }
+        const follow = () => {
+          if (!cover.isConnected) {
+            window.removeEventListener('resize', pin)
+            window.visualViewport?.removeEventListener('resize', pin)
+            return
+          }
+          pin()
+          requestAnimationFrame(follow)
+        }
+        window.addEventListener('resize', pin)
+        window.visualViewport?.addEventListener('resize', pin)
+        cover.dataset.startupAnchor = (originKnown ? 'screen' : 'client') + (viewport === frame.Viewport ? '-reported' : '-fallback')
+        follow()
+      } else if (receivedOffset) {
+        cover.style.setProperty('--startup-center-x', frame.X + 'px')
+        cover.style.setProperty('--startup-center-y', frame.Y + 'px')
+      }
+      cover.setAttribute('data-positioned', '')
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (cover.isConnected && !cover.hasAttribute('data-ready')) cover.dataset.logoPaintAt = String(performance.now())
+      }))
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initSplashCenter, { once: true })
+    else void initSplashCenter()
+    } else {
+    let splashOffset = { X: 0, Y: 0 }
+    let splashGeneration = 0
+    let splashFrame = 0
+    const positionSplash = () => {
+      splashFrame = 0
+      const cover = document.getElementById('gallery-startup')
+      if (!cover || cover.hasAttribute('data-ready')) return
+      const viewport = window.visualViewport
+      const visualX = viewport ? viewport.offsetLeft + (viewport.width - innerWidth) / 2 : 0
+      const visualY = viewport ? viewport.offsetTop + (viewport.height - innerHeight) / 2 : 0
+      cover.style.setProperty('--startup-center-x', (visualX + splashOffset.X) + 'px')
+      cover.style.setProperty('--startup-center-y', (visualY + splashOffset.Y) + 'px')
+    }
+    const updateSplashCenter = () => {
+      if (!document.getElementById('gallery-startup')) return
+      if (!splashFrame) splashFrame = requestAnimationFrame(positionSplash)
+      const generation = ++splashGeneration
+      void ipcRenderer.invoke('gallery:startup-center', { Width: innerWidth, Height: innerHeight }).then(offset => {
+        if (generation !== splashGeneration || !offset || !Number.isFinite(offset.X) || !Number.isFinite(offset.Y)) return
+        splashOffset = offset
+        if (!splashFrame) splashFrame = requestAnimationFrame(positionSplash)
+      }).catch(() => {})
+    }
+    document.addEventListener('DOMContentLoaded', updateSplashCenter, { once: true })
+    window.addEventListener('resize', updateSplashCenter)
+    window.visualViewport?.addEventListener('resize', updateSplashCenter)
+    window.visualViewport?.addEventListener('scroll', updateSplashCenter)
+    navigator.windowControlsOverlay?.addEventListener('geometrychange', updateSplashCenter)
+    }
     let startupCaptionRevision = 0
     const applyStartupCaption = maximized => {
       const button = document.querySelector('#gallery-startup [data-caption="maximize"]')
@@ -54,10 +195,18 @@ if (process.isMainFrame) {
       }
     })
   }
+  if (location.protocol === 'gallery:' && location.host === 'app' && location.pathname === '/WinUIonWeb/' &&
+      ['SystemBackdrops', 'CreateMultipleWindows'].includes(new URLSearchParams(location.search).get('systemBackdropSampleKind'))) {
+    contextBridge.exposeInMainWorld('winUIOnWebGalleryCaption', Object.freeze({
+      Platform: process.platform,
+      SetTitleBarTheme: dark => ipcRenderer.invoke('gallery:caption-theme', dark),
+    }))
+  }
   if (!process.argv.includes('--gallery-sample-caption') && !window.opener && location.protocol === 'gallery:' &&
       location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search) {
     contextBridge.exposeInMainWorld('galleryDesktopStartup', Object.freeze({
       Ready: () => ipcRenderer.send('gallery:startup-ready'),
+      ...(process.platform === 'linux' ? { MaterialsReady: () => ipcRenderer.send('gallery:startup-materials-ready') } : {}),
     }))
   }
   if (process.platform === 'win32') {

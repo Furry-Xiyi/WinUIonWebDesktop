@@ -23,3 +23,24 @@ test('bounded and validated IPC payloads; descriptions escape XML', () => {
   assert.equal(jumpItems([{ Title: 'Home', Route: '#/home?inject=args' }]), null)
   assert.equal(escapeXml('<" &>'), '&lt;&quot; &amp;&gt;')
 })
+
+test('startup center maps native outer frame into client viewport without guessing Wayland origin', () => {
+  const { startupCenterOffset } = require('../contract.cjs');
+  const outer={x:218,y:83,width:961,height:722}, client={x:219,y:83,width:960,height:720};
+  assert.deepEqual(startupCenterOffset(outer,client,1,true,{Width:961,Height:722}),{X:-1,Y:0});
+  assert.deepEqual(startupCenterOffset(outer,client,1,false,{Width:961,Height:722}),{X:0,Y:0});
+  const normal={x:10,y:40,width:900,height:700};
+  assert.deepEqual(startupCenterOffset(normal,normal,1.25,true,{Width:720,Height:560}),{X:0,Y:0});
+});
+
+test('startup frame cannot use a hidden viewport and waits for the final native/renderer resize', async () => {
+  const { waitForStartupFrame } = require('../contract.cjs');
+  let elapsed=0, samples=0;
+  const geometry=await waitForStartupFrame({
+    shown:()=>elapsed>=350, stopped:()=>false, now:()=>elapsed, pause:async ms=>{elapsed+=ms},
+    sample:async()=>{samples++;return {width:elapsed<550?1280:elapsed<900?1472:1440,height:744}},
+  },{minShown:720,stableFor:480,maxShown:2700,tick:50});
+  assert.deepEqual(geometry,{width:1440,height:744});
+  assert.equal(elapsed,1400);
+  assert.equal(samples,22);
+});

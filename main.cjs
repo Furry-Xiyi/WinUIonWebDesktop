@@ -2,11 +2,17 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { release: osRelease } = require('node:os')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, ipcMain, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
-const { APP_URL, appRoute, sampleDocument, samplePopup, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
+const { app, BrowserWindow, ipcMain, nativeImage, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
+const { APP_URL, appRoute, sampleDocument, samplePopup, standardSampleCaption, startupCenterOffset, waitForStartupFrame, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
 const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
+const { createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry } = require('./mica-wallpaper.cjs')
+const readMicaWallpaper = createMicaWallpaperReader({ nativeImage, screen, ozonePlatform: () => app.commandLine.getSwitchValue('ozone-platform') })
+const { createDesktopAcrylicHost } = require('./desktop-acrylic.cjs')
+const desktopAcrylicHost = createDesktopAcrylicHost({ screen })
 const readWindowsDpi = loadWindowsDpi()
 const product = 'WinUI on Web Gallery'
+const galleryLanguage = () => process.platform === 'linux' ? app.getPreferredSystemLanguages?.()[0] || app.getLocale() : app.getLocale()
+const linuxGalleryTitle = () => /^zh(?:[-_]|$)/i.test(galleryLanguage()) ? 'WinUI on Web 示例库' : product
 const windowsBadge = require('./windows-badge.cjs').loadWindowsBadge()
 const appId = windowsBadge?.appUserModelId ?? 'com.furryxiyi.winuionwebgallery'
 const debug = !app.isPackaged && process.env.WINUI_GALLERY_DESKTOP_DEBUG === '1'
@@ -65,7 +71,12 @@ const inkPen = require('./windows-ink-pen.cjs').loadWindowsInkPen()
 const activeSnap = new WeakMap()
 const sampleCaptionWindows = new WeakMap()
 const supportsColoredOverlay = process.platform === 'linux'
-const captionOverlay = dark => ({ height: captionHeight, color: '#00000000', symbolColor: dark ? '#FFFFFF' : '#000000' })
+const startupBackground = dark => dark ? '#202020' : '#f3f3f3'
+const captionOverlay = (dark, starting = false) => ({ height: captionHeight, color: starting ? startupBackground(dark) : '#00000000', symbolColor: dark ? '#FFFFFF' : '#000000' })
+function galleryCaptionWindowOptions(starting = false) {
+  return { titleBarStyle: 'hidden',
+    ...(usesWebCaption ? {} : { titleBarOverlay: supportsColoredOverlay ? captionOverlay(nativeTheme.shouldUseDarkColors, starting) : true }) }
+}
 const INDEX_CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -179,6 +190,7 @@ else {
       watchAccent.unref()
       app.once('will-quit', () => clearInterval(watchAccent))
     }
+    await desktopAcrylicHost.initialize()
     registerBackdropIpc()
     if (supportsInteractiveNotification()) {
       updateOwnNotificationShortcut()
@@ -196,13 +208,33 @@ else {
       const startupAtHome = smoke && process.argv.includes('--gallery-smoke-startup-home')
       const opening = present(smoke ? (startupAtHome ? '#/home' : '#/appnotification') : currentRoute)
       if (checkSlowStartup && startupAtHome) {
-        try { await verifyWaitingForHomeArtwork() }
+        try { await verifyStartupDoesNotWaitForHomeArtwork() }
         finally { releaseSlowHero?.() }
       }
       const win = await opening
       if (smoke) {
         if (process.argv.includes('--gallery-smoke-startup')) await verifyStartupScreen(win, startupAtHome)
         if (startupAtHome) await win.loadURL(APP_URL + '#/appnotification')
+        if (process.argv.includes('--gallery-smoke-wallpaper-mica')) {
+          const wallpaper = await win.webContents.executeJavaScript('(' + async function () {
+            const source = window.winUIOnWebMicaWallpaper
+            if (!source) throw new Error('Missing trusted wallpaper bridge')
+            const light = await source.Read('Light')
+            const dark = await source.Read('Dark')
+            if (!light?.Image || !dark?.Image) throw new Error('No local desktop wallpaper was available')
+            const root = document.getElementById('app')
+            window.dispatchEvent(new Event('focus'))
+            for (let index = 0; index < 100 && !root.dataset.winuiWallpaperMica; index++) await new Promise(resolve => setTimeout(resolve, 30))
+            const paint = getComputedStyle(root, '::before').backgroundImage
+            if (!root.dataset.winuiWallpaperMica || !paint.startsWith('url(')) throw new Error('Gallery application window did not paint Mica')
+            const invalid = await source.Read('not-a-theme')
+            if (invalid !== null) throw new Error('Wallpaper reader accepted an invalid theme')
+            return { render: root.dataset.systemBackdropState, paint: 'wallpaper', canDesktopAcrylic: await source.SupportsAcrylic(), width: dark.Width, height: dark.Height }
+          } + ')()')
+          console.log('Gallery wallpaper smoke:', JSON.stringify(wallpaper))
+          app.quit()
+          return
+        }
         const data = await win.webContents.executeJavaScript(`(async () => {
           const bridge = window.winUIOnWebDesktop;
           await new Promise((resolve, reject) => {
@@ -373,28 +405,19 @@ function connectWindowCaption(window, isCurrentDocument) {
     }
   }
 }
-async function verifyWaitingForHomeArtwork() {
-  const deadline = Date.now() + 15000
-  const find = async predicate => {
-    while (Date.now() < deadline) {
-      const result = await predicate()
-      if (result) return result
-      await new Promise(resolve => setTimeout(resolve, 25))
+async function verifyStartupDoesNotWaitForHomeArtwork() {
+  const deadline = Date.now() + 23000
+  while (Date.now() < deadline) {
+    const win = windows.values().next().value
+    if (slowHeroRequested && win && startupScreens.get(win)?.notified) {
+      const image = await win.webContents.executeJavaScript("document.querySelector('.home-header-project-icon')?.dataset.imageLoadState")
+      if (image !== 'pending') throw new Error('The test artwork was not held pending')
+      console.log('Gallery startup: first mounted page becomes usable without waiting for optional artwork.')
+      return
     }
-    throw new Error('Timed out detecting the deliberately delayed Gallery home image')
+    await new Promise(resolve => setTimeout(resolve, 30))
   }
-  const window = await find(() => slowHeroRequested && windows.values().next().value)
-  const contents = window.webContents
-  await find(() => contents.executeJavaScript("Boolean(document.querySelector('.home-header-project-icon[data-image-load-state=pending]'))"))
-  // The actual route and image control are already mounted. A readiness
-  // signal from Suspense alone would have exposed the incomplete frame.
-  await new Promise(resolve => setTimeout(resolve, 240))
-  const splash = startupScreens.get(window)
-  const status = await contents.executeJavaScript("document.querySelector('.home-header-project-icon')?.dataset.imageLoadState")
-  if (!splash || splash.notified || splash.backingReady || status !== 'pending' || window.getBackgroundColor() === '#00000000') {
-    throw new Error('Splash released before its bundled home artwork finished')
-  }
-  console.log('Gallery startup: mounted home held opaque while its bundled project icon was blocked.')
+  throw new Error('Optional artwork blocked startup readiness')
 }
 async function verifyStartupScreen(window, startupAtHome) {
   const splash = startupScreens.get(window)
@@ -444,10 +467,6 @@ async function verifyStartupScreen(window, startupAtHome) {
   }
   await waitFor(() => splash.notified)
   const rootSelector = startupAtHome ? '.gallery-home-scroll' : '.app-notification-page'
-  if (checkSlowStartup && startupAtHome) {
-    const painted = await window.webContents.executeJavaScript("Boolean(document.querySelector('.home-header-project-icon[data-image-load-state=ready] img')?.naturalWidth)")
-    if (!painted) throw new Error('Home hero was not decoded at the fade handoff')
-  }
   if (!await window.webContents.executeJavaScript('Boolean(document.querySelector(' + JSON.stringify(rootSelector) + '))')) {
     throw new Error('Startup announced readiness before the initial sample mounted')
   }
@@ -457,51 +476,54 @@ async function verifyStartupScreen(window, startupAtHome) {
   if (!await contents.executeJavaScript("!document.getElementById('gallery-startup')")) {
     throw new Error('Startup cover did not release the document')
   }
-  const fade = splash.fade
-  if (!fade || fade.end !== 0 || (process.argv.includes('--gallery-smoke-startup-reduced') && !fade.reduced) || (!fade.reduced && (fade.duration !== 167 || fade.timing !== 'linear' || fade.elapsed < 160 || !(fade.mid > 0 && fade.mid < 1)))) {
-    throw new Error('Startup did not complete the expected opacity transition: ' + JSON.stringify(fade))
-  }
-  console.log('Gallery startup: opaque until ready, 167 ms WinJS fade (or reduced-motion skip), final overlay removal passed.', JSON.stringify(fade))
+  if (splash.fade?.duration !== (splash.fade?.reduced ? 0 : 167)) throw new Error('Unexpected startup fade: ' + JSON.stringify(splash.fade))
+  console.log('Gallery startup: native paint and renderer readiness, CSS fade, and cover removal passed.', JSON.stringify(splash.fade))
 }
 function fadeStartupCover() {
   const cover = document.getElementById('gallery-startup')
   if (!cover) return null
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
-  const duration = 167
-  const timing = 'linear'
-  if (reduced) {
-    cover.style.opacity = '0'
-    return { reduced, end: Number(getComputedStyle(cover).opacity) }
-  }
+  const duration = Math.round(parseFloat(getComputedStyle(cover).transitionDuration) * 1000)
+  // Match Security Center: CSS handles the visual fade; transitionend
+  // is optional because a minimized/occluded window may not paint it.
   return new Promise(resolve => {
-    const start = performance.now()
-    let mid = null
-    function step() {
-      const elapsed = performance.now() - start
-      const opacity = Math.max(0, 1 - elapsed / duration)
-      cover.style.opacity = String(opacity)
-      if (mid === null && opacity < 0.75 && opacity > 0) mid = Number(getComputedStyle(cover).opacity)
-      if (opacity > 0) {
-        // A splash can be occluded or minimized. A monotonic clock advances
-        // even when the compositor does not request animation frames.
-        setTimeout(step, 8)
-      } else resolve({ reduced, duration, timing, elapsed, mid, end: Number(getComputedStyle(cover).opacity) })
+    let timer
+    const remove = () => {
+      clearTimeout(timer)
+      cover.remove()
+      resolve({ reduced, duration })
     }
-    step()
+    cover.addEventListener('transitionend', remove, { once: true })
+    cover.setAttribute('data-ready', '')
+    timer = setTimeout(remove, reduced ? 0 : 200)
   })
+}
+async function waitForStartupCenter() {
+  const cover = document.getElementById('gallery-startup')
+  if (!cover) return
+  if (!cover.dataset.logoPaintAt) await new Promise(resolve => {
+    const done = () => { clearTimeout(timer); observer.disconnect(); resolve() }
+    const observer = new MutationObserver(() => { if (cover.dataset.logoPaintAt) done() })
+    const timer = setTimeout(done, 1200)
+    observer.observe(cover, { attributes: true, attributeFilter: ['data-logo-paint-at'] })
+  })
+  // Time only the visible, centered logo. A slow app has usually already
+  // satisfied this; a cache-fast app still shows it before the normal fade.
+  const shownAt = Number(cover.dataset.logoPaintAt)
+  if (!Number.isFinite(shownAt)) return
+  const remaining = 160 - (performance.now() - shownAt)
+  if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining))
 }
 let startupIcon
 function injectStartupCover(html) {
   startupIcon ??= fs.readFileSync(path.join(__dirname, 'assets', 'AppIcon.png')).toString('base64')
-  const color = nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3'
-  const dark = nativeTheme.shouldUseDarkColors
-  const foreground = dark ? '#fff' : '#1a1a1a'
-  const zh = app.getLocale().toLowerCase().startsWith('zh')
-  const caption = usesWebCaption ? '<div class="caption" role="group">' +
+  const startupCaption = usesWebCaption || supportsColoredOverlay
+  const zh = /^zh(?:[-_]|$)/i.test(galleryLanguage())
+  const caption = startupCaption ? '<div class="caption" role="group">' +
     (zh
       ? '<button data-caption="minimize" aria-label="最小化" title="最小化"></button><button data-caption="maximize" data-maximize="最大化" data-restore="还原" aria-label="最大化" title="最大化"></button><button data-caption="close" aria-label="关闭" title="关闭"></button>'
       : '<button data-caption="minimize" aria-label="Minimize" title="Minimize"></button><button data-caption="maximize" data-maximize="Maximize" data-restore="Restore" aria-label="Maximize" title="Maximize"></button><button data-caption="close" aria-label="Close" title="Close"></button>') + '</div>' : ''
-  const captionCss = usesWebCaption ? '.caption{position:absolute;top:0;right:0;display:flex;height:46px;-webkit-app-region:no-drag}' +
+  const captionCss = startupCaption ? '.caption{position:absolute;top:0;right:0;display:flex;height:46px;-webkit-app-region:no-drag}' +
     '.caption button{width:46px;height:46px;display:grid;place-items:center;position:relative;padding:0;border:0;color:inherit;background:transparent}' +
     '.caption button:hover{background:rgba(127,127,127,.18)}.caption button:active{background:rgba(127,127,127,.27)}' +
     '.caption button[data-caption=close]:hover{background:#c42b1c;color:white}.caption button[data-caption=close]:active{background:#a32315}' +
@@ -513,16 +535,21 @@ function injectStartupCover(html) {
     '.caption [data-caption=maximize][data-maximized]::after{width:8px;height:8px;border-top:1px solid;border-right:1px solid;transform:translate(1px,-1px)}' +
     '.caption [data-caption=close]::before,.caption [data-caption=close]::after{width:13px;border-top:1px solid currentColor;transform:rotate(45deg)}' +
     '.caption [data-caption=close]::after{transform:rotate(-45deg)}' : ''
-  const css = 'body:has(>#gallery-startup)>:not(#gallery-startup){interactivity:inert}' +
-    '#gallery-startup{position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;' +
-    'overflow:hidden;background:' + color + ';color:' + foreground +
-    ';font:14px system-ui}' +
-    '#gallery-startup>img{width:96px;height:96px;object-fit:contain}' +
-    '#gallery-startup>p{position:absolute;top:calc(50% + 74px);margin:0;text-align:center}' +
-    captionCss.replaceAll('.caption', '#gallery-startup .caption') +
+  const linuxThemeCss = supportsColoredOverlay ?
+    'html[data-gallery-startup-native-caption] #gallery-startup .caption{display:none}' +
+    '#gallery-startup .startup-drag{position:absolute;inset:0 0 auto;height:46px;-webkit-app-region:drag}' : ''
+  const css = 'body:has(>#gallery-startup:not([data-ready]))>#app{interactivity:inert}' +
+    '#gallery-startup{position:fixed;inset:0;z-index:2147483647;overflow:hidden;background:#f3f3f3;color:#1a1a1a;font:14px system-ui;opacity:1;transition:opacity 167ms linear}' +
+    '@media(prefers-color-scheme:dark){#gallery-startup{background:#202020;color:#fff}}' +
+    (supportsColoredOverlay ? '#gallery-startup:not([data-positioned])>img{visibility:hidden}' : '') +
+    '#gallery-startup>img{position:absolute;top:var(--startup-anchor-y,calc(50% + var(--startup-center-y,0px)));left:var(--startup-anchor-x,calc(50% + var(--startup-center-x,0px)));display:block;width:96px;height:96px;object-fit:contain;transform:translate(-50%,-50%)}' +
+    '#gallery-startup>p{position:absolute;top:calc(50% + 65px);inset-inline:16px;margin:0;text-align:center}' +
+    '#gallery-startup[data-ready]{opacity:0;pointer-events:none}' +
+    '@media(prefers-reduced-motion:reduce){#gallery-startup{transition:none}}' +
+    captionCss.replaceAll('.caption', '#gallery-startup .caption') + linuxThemeCss +
     '@media(forced-colors:active){#gallery-startup{background:Canvas;color:CanvasText}}'
-  const cover = '<div id="gallery-startup" aria-label="' + (zh ? '正在启动示例库' : 'Starting Gallery') + '">' +
-    '<img draggable="false" alt="" src="data:image/png;base64,' + startupIcon + '">' + caption +
+  const cover = '<div id="gallery-startup" role="status" aria-label="' + (zh ? '正在启动示例库' : 'Starting Gallery') + '">' +
+    '<img draggable="false" alt="" src="data:image/png;base64,' + startupIcon + '">' + (supportsColoredOverlay ? '<div class="startup-drag" aria-hidden="true"></div>' : '') + caption +
     '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></div>'
   return html.replace(/<\/head>/i, '<style>' + css + '</style>$&')
     .replace(/<body(?:\s[^>]*)?>/i, tag => tag + cover)
@@ -531,29 +558,91 @@ function injectStartupCover(html) {
 function createStartupScreen(window, color, revealWindow, holdForTest) {
   const contents = window.webContents
   contents.backgroundThrottling = false
-  const failure = () => {
-    if (!contents.isDestroyed()) void contents.executeJavaScript(
-      "const status = document.querySelector('#gallery-startup > p'); if (status) status.hidden = false;"
-    ).catch(() => {})
+  const startupNotice = message => {
+    if (window.isDestroyed() || contents.isDestroyed() || startupScreens.get(window) !== state || state.backingReady) return
+    revealWindow()
+    void contents.executeJavaScript(`(() => {
+      const status = document.querySelector('#gallery-startup > p');
+      if (status) { if (${JSON.stringify(message)} != null) status.textContent = ${JSON.stringify(message)}; status.hidden = false; }
+    })()`).catch(() => {})
   }
-  const watchdog = setTimeout(failure, 30000)
+  const failure = () => startupNotice(/^zh(?:[-_]|$)/i.test(galleryLanguage())
+    ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.')
+  const watchdog = setTimeout(() => {
+    if (!state.backingReady) startupNotice(/^zh(?:[-_]|$)/i.test(galleryLanguage())
+      ? '启动比平时更久，仍在加载。' : 'Startup is taking longer than usual. Still loading…')
+    // If the compositor did not report its first paint, a mounted page can
+    // still replace the cover once the window has been presented.
+    if (state.notified && window.isVisible()) state.paintReady()
+  }, 30000)
   watchdog.unref()
   const state = {
-    material: 'mica', notified: false, holding: holdForTest,
-    handoff: null, fade: null, backingReady: false, navigated: false, dispose: cleanup,
+    material: 'mica', color, dark: nativeTheme.shouldUseDarkColors, systemAppearance: undefined, captionDark: undefined, notified: false, holding: holdForTest, materialsReady: false, logoRelease: null,
+    handoff: null, fade: null, backingReady: false, navigated: false, painted: window.isVisible(), dispose: cleanup,
+    paintReady() { state.painted = true; if (state.notified) void state.ready() },
+    waitForLogoRelease() {
+      return state.logoRelease ??= new Promise(resolve => { state.releaseLogoGate = resolve })
+    },
+    completeMaterials() {
+      state.materialsReady = true
+      if (state.notified) void state.ready()
+    },
+    waitForFrame() {
+      return state.stableFrame ??= waitForStartupFrame({
+        shown: () => state.painted && (window.isVisible() && !window.isMinimized() || smoke),
+        stopped: () => window.isDestroyed() || contents.isDestroyed() || startupScreens.get(window) !== state,
+        sample: () => {
+          const viewport = state.viewport
+          if (!viewport || window.isDestroyed() || contents.isDestroyed()) return null
+          const outer = window.getBounds(), content = window.getContentBounds()
+          const zoom = contents.getZoomFactor() || 1
+          const agrees = (actual, expected) => Math.abs(actual - expected) <= 3
+          if (!agrees(viewport.Width * zoom, content.width) || !agrees(viewport.Height * zoom, content.height)) return null
+          if (wallpaperOrigin(process.platform, process.env, app.commandLine.getSwitchValue('ozone-platform')) === 'Known') {
+            if (!agrees(viewport.ScreenX, content.x) || !agrees(viewport.ScreenY, content.y)) return null
+            if (window.isMaximized()) {
+              const work = screen.getDisplayMatching(outer).workArea
+              if (!agrees(outer.x, work.x) || !agrees(outer.y, work.y) || !agrees(outer.width, work.width) || !agrees(outer.height, work.height)) return null
+            }
+          }
+          return { Viewport: viewport, Outer: outer, Content: content, Zoom: zoom, Maximized: window.isMaximized() }
+        },
+      }, { maxShown: 7500 })
+    },
+    updateAppearance(dark) {
+      state.systemAppearance = dark
+      updateStartupOsAppearance()
+    },
     ready() {
       state.notified = true
-      if (state.holding) return
+      if (state.holding || !state.painted) return
+      if (supportsColoredOverlay && !state.materialsReady) {
+        // A failed integration must not keep an otherwise usable route
+        // covered indefinitely. Geometry is still checked after this deadline.
+        state.materialDeadline ??= setTimeout(() => state.completeMaterials(), 8000)
+        return
+      }
       return state.handoff ??= (async () => {
         if (window.isDestroyed() || startupScreens.get(window) !== state) return
         clearTimeout(watchdog)
+        clearTimeout(state.materialDeadline)
         state.backingReady = true
+        // Keep the cover through the first paint, like Security Center.
+        await new Promise(resolve => setTimeout(resolve, 90))
+        if (window.isDestroyed() || startupScreens.get(window) !== state) return
         try {
           if (nativeMica) {
             window.setBackgroundColor('#00000000')
             window.setBackgroundMaterial(state.material)
-          } else window.setBackgroundColor(color)
+          } else if (!desktopAcrylicHost.isActive(window)) window.setBackgroundColor(state.color)
           revealWindow()
+          if (supportsColoredOverlay) {
+            state.waitForLogoRelease()
+            state.releaseLogoGate(await state.waitForFrame())
+            if (window.isDestroyed() || startupScreens.get(window) !== state) return
+            if (await state.waitForLogoRelease()) await contents.executeJavaScript('(' + waitForStartupCenter.toString() + ')()')
+          }
+          if (window.isDestroyed() || startupScreens.get(window) !== state) return
           state.fade = await contents.executeJavaScript('(' + fadeStartupCover.toString() + ')()')
         } catch (error) {
           if (!window.isDestroyed() && !contents.isDestroyed()) console.warn('Gallery startup fade skipped:', error.message)
@@ -563,6 +652,7 @@ function createStartupScreen(window, color, revealWindow, holdForTest) {
               "document.getElementById('gallery-startup')?.remove();"
             ) } catch {}
             if (!window.isDestroyed() && !contents.isDestroyed() && startupScreens.get(window) === state) {
+              if (supportsColoredOverlay) window.setTitleBarOverlay(captionOverlay(state.captionDark ?? state.dark))
               cleanup()
               if (!smoke) contents.backgroundThrottling = true
               if (window.isFocused()) contents.focus()
@@ -575,6 +665,7 @@ function createStartupScreen(window, color, revealWindow, holdForTest) {
   function cleanup() {
     clearTimeout(watchdog)
     if (startupScreens.get(window) === state) startupScreens.delete(window)
+    nativeTheme.off('updated', updateStartupOsAppearance)
     contents.removeListener('did-fail-load', failedLoad)
     contents.removeListener('render-process-gone', failure)
     window.removeListener('closed', cleanup)
@@ -582,7 +673,15 @@ function createStartupScreen(window, color, revealWindow, holdForTest) {
   function failedLoad(_event, code, _description, _url, isMainFrame) {
     if (isMainFrame && code !== -3) { revealWindow(); failure() }
   }
+  const updateStartupOsAppearance = () => {
+    if (window.isDestroyed() || contents.isDestroyed() || state.backingReady || startupScreens.get(window) !== state) return
+    state.dark = state.systemAppearance ?? nativeTheme.shouldUseDarkColors
+    state.color = startupBackground(state.dark)
+    window.setBackgroundColor(state.color)
+    if (supportsColoredOverlay) window.setTitleBarOverlay(captionOverlay(state.dark, true))
+  }
   startupScreens.set(window, state)
+  if (supportsColoredOverlay) nativeTheme.on('updated', updateStartupOsAppearance)
   contents.on('did-fail-load', failedLoad)
   contents.on('render-process-gone', failure)
   window.once('closed', cleanup)
@@ -591,13 +690,13 @@ function createStartupScreen(window, color, revealWindow, holdForTest) {
 function createWindow() {
   const startupColor = nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3'
   const window = new BrowserWindow({
-    title: product, icon: iconPath, width: 1280, height: 880, minWidth: 620, minHeight: 440,
+    title: process.platform === 'linux' ? linuxGalleryTitle() : product, icon: iconPath, width: 1280, height: 880, minWidth: 620, minHeight: 440,
     show: false, autoHideMenuBar: true, backgroundColor: startupColor,
-    titleBarStyle: 'hidden',
+    ...(desktopAcrylicHost.transparentWindows() ? { transparent: true } : {}),
+    ...galleryCaptionWindowOptions(true),
     ...(smoke && usesWebCaption ? { opacity: 0, focusable: false } : {}),
     // On Windows, the Gallery draws the caption buttons and calls the host directly.
     // On other platforms Chromium keeps managing the native caption overlay.
-    ...(usesWebCaption ? {} : { titleBarOverlay: supportsColoredOverlay ? captionOverlay(nativeTheme.shouldUseDarkColors) : true }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false, backgroundThrottling: false, additionalArguments: setNativeSnapRect ? ['--gallery-native-snap'] : [] },
   })
   syncWindowsScale(window, screen, readWindowsDpi)
@@ -614,7 +713,7 @@ function createWindow() {
   }
   const contents = window.webContents
   createStartupScreen(window, startupColor, revealWindow, smoke && process.argv.includes('--gallery-smoke-startup'))
-  window.once('ready-to-show', revealWindow)
+  window.once('ready-to-show', () => { revealWindow(); startupScreens.get(window)?.paintReady() })
   contents.on('did-start-navigation', (_event, url, isSameDocument, isMainFrame) => {
     if (!isMainFrame || isSameDocument || !trust(url)) return
     const current = startupScreens.get(window)
@@ -624,9 +723,14 @@ function createWindow() {
     }
     current?.dispose()
     if (nativeMica) window.setBackgroundMaterial('none')
-    window.setBackgroundColor(startupColor)
-    createStartupScreen(window, startupColor, revealWindow, false)
-    startupScreens.get(window).navigated = true
+    else void desktopAcrylicHost.apply(window, false, nativeTheme.shouldUseDarkColors ? 'Dark' : 'Light')
+    const restartColor = supportsColoredOverlay ? startupBackground(nativeTheme.shouldUseDarkColors) : startupColor
+    window.setBackgroundColor(restartColor)
+    if (supportsColoredOverlay) window.setTitleBarOverlay(captionOverlay(nativeTheme.shouldUseDarkColors, true))
+    createStartupScreen(window, restartColor, revealWindow, false)
+    const restarted = startupScreens.get(window)
+    restarted.navigated = true
+    if (current?.painted || presented) restarted.paintReady()
   })
   contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
     if (isMainFrame && appRoute(url)?.split('?')[0] !== '#/systembackdropelement') desktopAcrylic?.clearRegion(window)
@@ -646,7 +750,7 @@ function createWindow() {
   contents.on('did-create-window', (child, details) => watchSampleWindow(child, samplePopup(contents.getURL(), details.url, 'popup=yes')))
   contents.setWindowOpenHandler(({ url, features }) => {
     const kind = samplePopup(contents.getURL(), url, features)
-    if (kind) return allowSampleWindow(kind)
+    if (kind) return allowSampleWindow(kind, contents.getURL())
     if (trust(url)) {
       const other = createWindow()
       void other.loadURL(url).catch(error => { console.error(error); other.close() })
@@ -657,14 +761,18 @@ function createWindow() {
 }
 // Electron must create the popup itself: the adapters use the returned WindowProxy
 // and the same-origin opener to complete mounting and tab transfer.
-function allowSampleWindow(kind) {
+function allowSampleWindow(kind, source) {
+  const standard = standardSampleCaption(source, kind)
   return { action: 'allow', overrideBrowserWindowOptions: {
-    icon: iconPath, show: false, frame: true, titleBarStyle: usesWebCaption ? 'hidden' : 'default', titleBarOverlay: false,
+    icon: iconPath, show: false,
+    ...(standard ? galleryCaptionWindowOptions() : { frame: !(kind === 'backdrop' && desktopAcrylicHost.transparentWindows()),
+      titleBarStyle: usesWebCaption ? 'hidden' : 'default', titleBarOverlay: false }),
+    ...(kind === 'backdrop' && desktopAcrylicHost.transparentWindows() ? { transparent: true } : {}),
     ...(kind === 'tab' && usesWebCaption ? { minWidth: 360 } : {}),
     autoHideMenuBar: true, backgroundColor: nativeMica && kind === 'backdrop' ? '#00000000' : nativeTheme.shouldUseDarkColors ? '#202020' : '#ffffff',
     ...(smoke && usesWebCaption ? { opacity: 0, focusable: false } : {}),
     webPreferences: {
-      preload: usesWebCaption ? path.join(__dirname, 'preload.cjs') : undefined,
+      preload: usesWebCaption || kind === 'backdrop' ? path.join(__dirname, 'preload.cjs') : undefined,
       additionalArguments: usesWebCaption ? ['--gallery-sample-caption', ...(setNativeSnapRect ? ['--gallery-native-snap'] : [])] : [],
       sandbox: true,
       contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false,
@@ -674,10 +782,8 @@ function allowSampleWindow(kind) {
 function watchSampleWindow(child, kind) {
   if (!kind) { child.destroy(); return }
   syncWindowsScale(child, screen, readWindowsDpi)
-  if (usesWebCaption) {
-    sampleCaptionWindows.set(child, kind)
-    connectWindowCaption(child, url => sampleDocument(url) === kind)
-  }
+  if (usesWebCaption || kind === 'backdrop') sampleCaptionWindows.set(child, kind)
+  if (usesWebCaption) connectWindowCaption(child, url => sampleDocument(url) === kind)
   const contents = child.webContents
   const check = (event, url) => { if (sampleDocument(url) !== kind) event.preventDefault() }
   contents.on('will-attach-webview', event => event.preventDefault())
@@ -690,7 +796,7 @@ function watchSampleWindow(child, kind) {
   contents.on('did-create-window', (other, details) => watchSampleWindow(other, samplePopup(contents.getURL(), details.url, 'popup=yes')))
   contents.setWindowOpenHandler(({ url, features }) => {
     const popupKind = samplePopup(contents.getURL(), url, features)
-    if (popupKind) return allowSampleWindow(popupKind)
+    if (popupKind) return allowSampleWindow(popupKind, contents.getURL())
     if (sampleDocument(contents.getURL()) === kind) openExternal(url)
     return { action: 'deny' }
   })
@@ -978,11 +1084,17 @@ function openExternal(raw) {
 async function present(route) {
   if (!app.isReady()) { currentRoute = route; await app.whenReady() }
   let window = BrowserWindow.getFocusedWindow() ?? windows.values().next().value
+  const loadRoute = async (target, next) => {
+    try { await target.loadURL(APP_URL + next) }
+    catch (error) {
+      if (error.code !== 'ERR_ABORTED' || target.isDestroyed() || !trust(target.webContents.getURL())) throw error
+    }
+  }
   if (!window) {
     window = createWindow()
-    await window.loadURL(APP_URL + (route ?? ''))
+    await loadRoute(window, route ?? '')
   } else {
-    if (route) await window.loadURL(APP_URL + route)
+    if (route) await loadRoute(window, route)
     if (!smoke) {
       if (window.isMinimized()) window.restore()
       window.show()
@@ -1024,6 +1136,68 @@ function backdropSender(event, scope) {
   return scope === 'application' && senderIsTrusted(event) ? win : null
 }
 function registerBackdropIpc() {
+  const wallpaperWindows = new WeakMap()
+  const wallpaperInvalidators = new Set()
+  const stopWallpaperWatch = readMicaWallpaper.Watch(() => {
+    for (const invalidate of wallpaperInvalidators) invalidate()
+  })
+  app.once('will-quit', stopWallpaperWatch)
+  const materialHostWindow = event => {
+    if (!['darwin', 'linux'].includes(process.platform) || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) return null
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || win.isDestroyed()) return null
+    const url = event.senderFrame.url
+    return senderIsTrusted(event) || sampleCaptionWindows.get(win) === 'backdrop' && sampleDocument(url) === 'backdrop' &&
+      new URL(url).searchParams.get('systemBackdropSampleKind') === 'SystemBackdrops' ? win : null
+  }
+  ipcMain.handle('gallery:desktop-acrylic-supported', event => {
+    const win = materialHostWindow(event)
+    return !!win && desktopAcrylicHost.supports(win)
+  })
+  ipcMain.handle('gallery:desktop-acrylic-apply', (event, kind, theme, active) => {
+    const win = materialHostWindow(event)
+    if (!win || !['none', 'Base', 'Thin'].includes(kind) || !['Light', 'Dark'].includes(theme) || typeof active !== 'boolean') return false
+    return desktopAcrylicHost.apply(win, kind !== 'none' && active, theme, kind)
+  })
+  ipcMain.handle('gallery:mica-wallpaper', async (event, theme, revision) => {
+    if (!['darwin', 'linux'].includes(process.platform) || (theme !== 'Dark' && theme !== 'Light') ||
+        (revision !== undefined && (typeof revision !== 'string' || !/^\d{1,20}$/.test(revision))) ||
+        !event.senderFrame || event.senderFrame !== event.sender.mainFrame) return null
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || win.isDestroyed()) return null
+    const url = event.senderFrame.url
+    const ownSample = sampleCaptionWindows.get(win) === 'backdrop' && sampleDocument(url) === 'backdrop' &&
+      new URL(url).searchParams.get('systemBackdropSampleKind') === 'SystemBackdrops'
+    if (!senderIsTrusted(event) && !ownSample) return null
+    if (!wallpaperWindows.has(win)) {
+      const invalidate = () => { if (!win.isDestroyed()) win.webContents.send('gallery:mica-geometry') }
+      let lastGeometry
+      const publishGeometry = (geometry, fromRead = false) => {
+        if (!geometry) return
+        const displayKey = JSON.stringify([geometry.Display, geometry.ZoomFactor, geometry.Origin])
+        const fullKey = JSON.stringify(geometry)
+        if (lastGeometry?.fullKey === fullKey) return
+        const displayChanged = lastGeometry && lastGeometry.displayKey !== displayKey
+        lastGeometry = { fullKey, displayKey }
+        if (fromRead) return
+        if (displayChanged) invalidate()
+        win.webContents.send('gallery:mica-position', geometry)
+      }
+      const motion = observeWallpaperGeometry(win, () => publishGeometry(readMicaWallpaper.Geometry(win)), {
+        poll: process.platform === 'linux' && wallpaperOrigin(process.platform, process.env, app.commandLine.getSwitchValue('ozone-platform')) === 'Known',
+        delay: 16,
+      })
+      wallpaperWindows.set(win, publishGeometry)
+      wallpaperInvalidators.add(invalidate)
+      screen.on('display-metrics-changed', invalidate); screen.on('display-added', invalidate); screen.on('display-removed', invalidate)
+      win.once('closed', () => { motion.close(); wallpaperInvalidators.delete(invalidate); screen.off('display-metrics-changed', invalidate); screen.off('display-added', invalidate); screen.off('display-removed', invalidate) })
+    }
+    const frame = event.senderFrame
+    const result = await readMicaWallpaper(win, theme, revision)
+    if (event.senderFrame !== frame || frame !== event.sender.mainFrame || frame.url !== url) return null
+    wallpaperWindows.get(win)?.(result?.Geometry, true)
+    return result
+  })
   const validBrushProfile = profile => profile && ['tint', 'tintAlpha', 'luminosityColor', 'luminosity'].every(key =>
     Number.isInteger(profile[key]) && profile[key] >= 0 && profile[key] <=
       (key === 'tint' || key === 'luminosityColor' ? 0xffffff : 255))
@@ -1074,6 +1248,43 @@ function registerIpc() {
   })
   ipcMain.on('gallery:ink-pen-end', (event, stroke) => {
     if (inkPen && senderIsTrusted(event)) inkPen.end(BrowserWindow.fromWebContents(event.sender), stroke)
+  })
+  ipcMain.on('gallery:startup-system-theme', (event, dark) => {
+    if (!supportsColoredOverlay || typeof dark !== 'boolean' || !senderIsTrusted(event)) return
+    startupScreens.get(BrowserWindow.fromWebContents(event.sender))?.updateAppearance(dark)
+  })
+  ipcMain.on('gallery:startup-viewport', (event, viewport) => {
+    if (!supportsColoredOverlay || !senderIsTrusted(event)) return
+    const state = startupScreens.get(BrowserWindow.fromWebContents(event.sender))
+    if (!state || !viewport) return
+    const { Width, Height, Dpr, ScreenX, ScreenY, Caption } = viewport
+    if (![Width, Height, Dpr, ScreenX, ScreenY].every(Number.isFinite) ||
+        Width < 1 || Width > 65536 || Height < 1 || Height > 65536 || Dpr < 0.1 || Dpr > 20 ||
+        Math.abs(ScreenX) > 262144 || Math.abs(ScreenY) > 262144 ||
+        (Caption !== null && (!Array.isArray(Caption) || Caption.length !== 4 || !Caption.every(Number.isFinite)))) return
+    state.viewport = { Width, Height, Dpr, ScreenX, ScreenY, Caption }
+  })
+  ipcMain.handle('gallery:startup-center', async (event, viewport) => {
+    if (!senderIsTrusted(event)) return null
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const state = startupScreens.get(win)
+    if (!win || win.isDestroyed() || !state) return null
+    if (!supportsColoredOverlay) return startupCenterOffset(win.getBounds(), win.getContentBounds(), win.webContents.getZoomFactor() || 1, true, viewport)
+    const frame = await state.waitForLogoRelease()
+    if (!frame || win.isDestroyed() || !win.isVisible() && !smoke || startupScreens.get(win) !== state) return null
+    const originKnown = wallpaperOrigin(process.platform, process.env, app.commandLine.getSwitchValue('ozone-platform')) === 'Known'
+    // The renderer probe can time out during initialization even though the
+    // native window is visible. Native bounds still define the center, and
+    // the preload can take viewport measurements locally in this case.
+    const outer = frame?.Outer ?? win.getBounds()
+    const content = frame?.Content ?? win.getContentBounds()
+    const zoom = frame?.Zoom ?? (win.webContents.getZoomFactor() || 1)
+    const center = originKnown ? { X: outer.x + outer.width / 2 - content.x, Y: outer.y + outer.height / 2 - content.y } : null
+    return { ...startupCenterOffset(outer, content, zoom, originKnown, frame?.Viewport), Viewport: frame?.Viewport, Zoom: zoom, OriginKnown: originKnown, CenterInContent: center, Shown: true }
+  })
+  ipcMain.on('gallery:startup-materials-ready', event => {
+    if (!supportsColoredOverlay || !senderIsTrusted(event)) return
+    startupScreens.get(BrowserWindow.fromWebContents(event.sender))?.completeMaterials()
   })
   ipcMain.on('gallery:startup-ready', event => {
     if (!senderIsTrusted(event)) return
@@ -1135,8 +1346,20 @@ function registerIpc() {
     })
   }
   ipcMain.handle('gallery:caption-theme', (event, dark) => {
-    if (!senderIsTrusted(event) || typeof dark !== 'boolean') return false
-    if (supportsColoredOverlay) BrowserWindow.fromWebContents(event.sender)?.setTitleBarOverlay(captionOverlay(dark))
+    if (typeof dark !== 'boolean') return false
+    const trustedApp = senderIsTrusted(event)
+    const contents = event.sender
+    const isStandardSample = event.senderFrame && event.senderFrame === contents.mainFrame &&
+      sampleCaptionWindows.get(BrowserWindow.fromWebContents(contents)) === 'backdrop' &&
+      sampleDocument(event.senderFrame.url) === 'backdrop' &&
+      ['SystemBackdrops','CreateMultipleWindows'].includes(new URL(event.senderFrame.url).searchParams.get('systemBackdropSampleKind'))
+    if (!trustedApp && !isStandardSample) return false
+    if (supportsColoredOverlay) {
+      const window = BrowserWindow.fromWebContents(event.sender)
+      const startup = startupScreens.get(window)
+      if (startup) startup.captionDark = dark
+      else if (window) window.setTitleBarOverlay(captionOverlay(dark))
+    }
     return true
   })
   ipcMain.handle('gallery:snap-caption-mode', (event, mode) => {
@@ -1155,8 +1378,9 @@ function registerIpc() {
   })
   // Only a trusted Gallery frame may act on its own BrowserWindow.
   ipcMain.handle('gallery:window-control', (event, operation) => {
-    if (!usesWebCaption || !captionSenderIsTrusted(event)) return false
     const window = BrowserWindow.fromWebContents(event.sender)
+    const linuxStartup = supportsColoredOverlay && startupScreens.has(window) && senderIsTrusted(event)
+    if ((!usesWebCaption || !captionSenderIsTrusted(event)) && !linuxStartup) return false
     if (!window || window.isDestroyed()) return false
     switch (operation) {
       case 'is-maximized': return window.isMaximized()

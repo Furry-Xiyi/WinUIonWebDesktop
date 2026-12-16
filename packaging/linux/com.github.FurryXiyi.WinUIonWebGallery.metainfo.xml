@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.FurryXiyi.WinUIonWebGallery</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>WinUI on Web Gallery</name>
+  <name xml:lang="zh_CN">WinUI on Web 示例库</name>
+  <summary>Explore WinUI on Web controls and design samples</summary>
+  <summary xml:lang="zh_CN">探索 WinUI on Web 控件和设计示例</summary>
+  <description>
+    <p>Browse interactive control examples, design resources and XAML examples in this desktop edition of WinUI on Web Gallery.</p>
+    <p xml:lang="zh_CN">在 WinUI on Web 示例库桌面版中浏览交互式控件、设计资源和 XAML 示例。</p>
+  </description>
+  <developer id="com.github.FurryXiyi"><name>Furry-Xiyi</name></developer>
+  <launchable type="desktop-id">winuionweb-desktop.desktop</launchable>
+  <icon type="stock">winuionweb-desktop</icon>
+  <url type="homepage">https://github.com/Furry-Xiyi/WinUIonWebDesktop</url>
+  <content_rating type="oars-1.1"/>
+</component>

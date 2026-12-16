@@ -100,3 +100,25 @@ data first; leave unrelated apps and the independent desktop shortcut alone.
 ## 许可证
 
 桌面壳自有代码采用 [MIT](LICENSE)。Electron 及其他依赖保留各自的许可证；打包时嵌入的 Gallery 资源见[示例库的第三方声明](https://github.com/Furry-Xiyi/WinUIonWeb-Gallery/blob/master/THIRD_PARTY_NOTICES.md)。
+
+## Desktop backdrops
+
+WinUI on Web exposes the Window.SystemBackdrop declaration for Gallery and other hosts.
+On Windows 11, Electron passes Mica and Desktop Acrylic to DWM. On macOS
+and GNOME/Ubuntu, the host can supply the current wallpaper to the library's
+Mica compositor. The renderer receives a bounded image and viewport geometry
+over trusted, main-frame-only IPC, not filesystem access or a screen capture.
+Unsupported wallpaper types and desktop environments use the solid fallback.
+
+Desktop Acrylic needs real behind-window blur. On macOS the host uses
+AppKit vibrancy through Electron; on KDE X11 it requires an active KWin Blur
+effect and xprop. The library's Acrylic brush paints the tint and noise over
+that blur. GNOME Wayland, unsupported compositors, and ordinary browsers
+do not advertise Desktop Acrylic and use the opaque fallback instead.
+
+The same Window.SystemBackdrop XAML property can declare either material:
+
+    <Window.SystemBackdrop><MicaBackdrop Kind="Base" /></Window.SystemBackdrop>
+    <Window.SystemBackdrop><DesktopAcrylicBackdrop /></Window.SystemBackdrop>
+
+Use only one property declaration per Window.

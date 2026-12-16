@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=WinUI on Web Gallery
+Name[zh]=WinUI on Web 示例库
+Name[zh_CN]=WinUI on Web 示例库
+Exec="/opt/WinUI on Web Gallery/winuionweb-desktop" %U
+Terminal=false
+Type=Application
+Icon=winuionweb-desktop
+StartupWMClass=WinUI on Web Gallery
+Comment=Explore WinUI on Web controls and design samples
+Comment[zh]=探索 WinUI on Web 控件和设计示例
+Comment[zh_CN]=探索 WinUI on Web 控件和设计示例
+Categories=Development;

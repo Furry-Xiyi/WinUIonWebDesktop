@@ -18,3 +18,13 @@ test('only supported same-app sample documents and launch sources are accepted',
     assert.equal(sampleDocument(url), null, url)
   }
 })
+
+test('system backdrop and multiple-window samples alone share regular Gallery chrome', () => {
+  const { standardSampleCaption } = require('../contract.cjs');
+  for (const route of ['systembackdrops', 'createmultiplewindows'])
+    assert.equal(standardSampleCaption('gallery://app/WinUIonWeb/#/'+route,'backdrop'),true);
+  for (const route of ['titlebar','appwindow','tabview','home'])
+    assert.equal(standardSampleCaption('gallery://app/WinUIonWeb/#/'+route,'backdrop'),false);
+  assert.equal(standardSampleCaption('https://example.com/#/systembackdrops','backdrop'),false);
+  assert.equal(standardSampleCaption('gallery://app/WinUIonWeb/#/systembackdrops','tab'),false);
+});

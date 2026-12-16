@@ -44,6 +44,54 @@ function samplePopup(source, target, features) {
   return null
 }
 
+function standardSampleCaption(source, kind) {
+  const route = appRoute(source)?.split('?')[0]
+  return kind === 'backdrop' && (route === '#/systembackdrops' || route === '#/createmultiplewindows')
+}
+
+/** Offset the web client midpoint to the visible native window midpoint, in CSS px.
+ * On Wayland absolute origins are unavailable; a hidden WCO is already included
+ * in the content rectangle, so do not infer an offset from a fabricated origin. */
+function startupCenterOffset(bounds, content, zoom, originKnown = true, viewport) {
+  if (!originKnown || !Number.isFinite(zoom) || zoom <= 0) return { X: 0, Y: 0 }
+  if (![bounds, content].every(rect => rect && [rect.x,rect.y,rect.width,rect.height].every(Number.isFinite) && rect.width > 0 && rect.height > 0)) return { X: 0, Y: 0 }
+  const axis = (outerStart, clientStart, outerSize, clientSize, cssSize) => {
+    const measured = clientSize / zoom
+    const viewportSize = Number.isFinite(cssSize) && Math.abs(cssSize - measured) <= 4 ? cssSize : measured
+    return (outerStart - clientStart + outerSize / 2) / zoom - viewportSize / 2
+  }
+  const X = axis(bounds.x, content.x, bounds.width, content.width, viewport?.Width)
+  const Y = axis(bounds.y, content.y, bounds.height, content.height, viewport?.Height)
+  return Math.abs(X) <= 120 && Math.abs(Y) <= 120 ? { X, Y } : { X: 0, Y: 0 }
+}
+
+/** Wait for an actual shown frame and for the WM + renderer geometry to agree.
+ * No amount of stable metrics in an off-screen webContents is sufficient. */
+async function waitForStartupFrame({ shown, sample, stopped, now = Date.now, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) },
+  { minShown = 720, stableFor = 480, maxShown = 2700, maxWait = 36500, tick = 55 } = {}) {
+  const began = now()
+  let shownAt, stableAt, previous, latest
+  while (!stopped() && now() - began < maxWait) {
+    if (shown()) {
+      shownAt ??= now()
+      latest = await sample()
+      if (stopped()) break
+      if (!shown()) { shownAt = stableAt = previous = undefined; latest = null }
+      else {
+        const current = latest && JSON.stringify(latest)
+        if (current !== previous || !current) stableAt = now()
+        previous = current
+        if (current && now() - shownAt >= minShown && now() - (stableAt ?? now()) >= stableFor) return latest
+        if (now() - shownAt >= maxShown) return latest
+      }
+    } else {
+      shownAt = stableAt = previous = undefined
+    }
+    await pause(tick)
+  }
+  return null
+}
+
 function assetPath(directory, absolute) {
   const url = parse(absolute)
   if (!url || !isSameHost(url) || !url.pathname.startsWith(ROOT)) return null
@@ -133,4 +181,4 @@ function parseNotificationActivation(details) {
   return route ? { Route: route } : null
 }
 
-module.exports = { APP_URL, appRoute, sampleDocument, samplePopup, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems, escapeXml }
+module.exports = { APP_URL, appRoute, sampleDocument, samplePopup, standardSampleCaption, startupCenterOffset, waitForStartupFrame, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems, escapeXml }

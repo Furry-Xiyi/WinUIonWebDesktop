@@ -1,6 +1,6 @@
 {
   "name": "winuionweb-desktop",
-  "version": "2026.1215.3",
+  "version": "2026.1216.3",
   "private": true,
   "description": "Native desktop host for WinUI on Web Gallery",
   "author": "Furry-Xiyi",
@@ -49,6 +49,8 @@
       "windows-snap.cjs",
       "windows-dpi.cjs",
       "windows-accent.cjs",
+      "mica-wallpaper.cjs",
+      "desktop-acrylic.cjs",
       "windows-ink-pen.cjs",
       "app-window.cjs",
       "app-window-preload.cjs",
