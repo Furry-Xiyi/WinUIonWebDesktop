@@ -214,7 +214,7 @@ function createMicaWallpaperReader({ nativeImage, screen, platform = process.pla
 
 /** XWayland can defer Electron's move event until mouse-up. Poll only the client
  * bounds after the window requests Mica, and publish a true frame throttle. */
-function observeWallpaperGeometry(win, publish, { poll = false, delay = 38 } = {}) {
+function observeWallpaperGeometry(win, publish, { poll = false, delay = 38, immediate = false, pollInterval = delay } = {}) {
   let pending = false, gate, lastBounds;
   const signature = () => {
     const {x, y, width, height} = win.getContentBounds();
@@ -236,6 +236,10 @@ function observeWallpaperGeometry(win, publish, { poll = false, delay = 38 } = {
   };
   const invalidate = () => {
     if (win.isDestroyed()) return;
+    // XWayland's event and sampling paths must not stack two frame delays.
+    // Resolve the newest bounds and send immediately; the renderer applies a
+    // retained-layer transform, not a wallpaper read or repaint.
+    if (immediate) { publish(); return; }
     if (gate) { pending = true; return; }
     emit();
   };
@@ -247,7 +251,10 @@ function observeWallpaperGeometry(win, publish, { poll = false, delay = 38 } = {
     invalidate();
   };
   lastBounds = signature();
-  const timer = poll ? setInterval(boundsChanged, delay) : undefined;
+  const timer = poll ? setInterval(() => {
+    if (immediate && win.isFocused?.() === false) return;
+    boundsChanged();
+  }, pollInterval) : undefined;
   timer?.unref?.();
   win.on('move', boundsChanged); win.on('resize', boundsChanged);
   return { invalidate, close() {
@@ -256,5 +263,21 @@ function observeWallpaperGeometry(win, publish, { poll = false, delay = 38 } = {
     pending = false;
   }};
 }
-module.exports = { createMicaWallpaperReader, gsettingsValue, sourceFor, wallpaperOrigin, observeWallpaperGeometry };
+// Movement is replaceable state. Limit IPC to one in-flight position, and
+// replace any pending position instead of asking the renderer to replay it.
+function createWallpaperPlacementMailbox(send) {
+  let sequence=0, inflight=0, latest;
+  const flush=()=>{
+    if (inflight || latest===undefined) return;
+    const value=latest; latest=undefined;
+    inflight=++sequence;
+    send(value,inflight);
+  };
+  return {
+    offer(value) { latest=value; flush(); },
+    ack(ticket) { if (ticket!==inflight||!inflight) return; inflight=0; flush(); },
+    reset() { latest=undefined; inflight=0; },
+  };
+}
+module.exports = { createWallpaperPlacementMailbox, createMicaWallpaperReader, gsettingsValue, sourceFor, wallpaperOrigin, observeWallpaperGeometry };
 

@@ -5,7 +5,7 @@ const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, ipcMain, nativeImage, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
 const { APP_URL, appRoute, sampleDocument, samplePopup, standardSampleCaption, startupCenterOffset, waitForStartupFrame, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
 const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
-const { createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry } = require('./mica-wallpaper.cjs')
+const { createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry, createWallpaperPlacementMailbox } = require('./mica-wallpaper.cjs')
 const readMicaWallpaper = createMicaWallpaperReader({ nativeImage, screen, ozonePlatform: () => app.commandLine.getSwitchValue('ozone-platform') })
 const { createDesktopAcrylicHost } = require('./desktop-acrylic.cjs')
 const desktopAcrylicHost = createDesktopAcrylicHost({ screen })
@@ -1159,6 +1159,10 @@ function registerBackdropIpc() {
     if (!win || !['none', 'Base', 'Thin'].includes(kind) || !['Light', 'Dark'].includes(theme) || typeof active !== 'boolean') return false
     return desktopAcrylicHost.apply(win, kind !== 'none' && active, theme, kind)
   })
+  ipcMain.on('gallery:mica-position-applied', (event, ticket) => {
+    const win=materialHostWindow(event)
+    if (win && process.platform === 'linux' && Number.isSafeInteger(ticket)) wallpaperWindows.get(win)?.positions.ack(ticket)
+  })
   ipcMain.handle('gallery:mica-wallpaper', async (event, theme, revision) => {
     if (!['darwin', 'linux'].includes(process.platform) || (theme !== 'Dark' && theme !== 'Light') ||
         (revision !== undefined && (typeof revision !== 'string' || !/^\d{1,20}$/.test(revision))) ||
@@ -1172,6 +1176,11 @@ function registerBackdropIpc() {
     if (!wallpaperWindows.has(win)) {
       const invalidate = () => { if (!win.isDestroyed()) win.webContents.send('gallery:mica-geometry') }
       let lastGeometry
+      const positions = createWallpaperPlacementMailbox((geometry,ticket) => {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('gallery:mica-position', geometry, ticket)
+      })
+      const resetPositions = (_event, _url, sameDocument, mainFrame) => { if (mainFrame && !sameDocument) { positions.reset(); lastGeometry=undefined } }
+      win.webContents.on('did-start-navigation', resetPositions)
       const publishGeometry = (geometry, fromRead = false) => {
         if (!geometry) return
         const displayKey = JSON.stringify([geometry.Display, geometry.ZoomFactor, geometry.Origin])
@@ -1181,21 +1190,25 @@ function registerBackdropIpc() {
         lastGeometry = { fullKey, displayKey }
         if (fromRead) return
         if (displayChanged) invalidate()
-        win.webContents.send('gallery:mica-position', geometry)
+        if (process.platform === 'linux') positions.offer(geometry)
+        else win.webContents.send('gallery:mica-position', geometry)
       }
+      const fastLinuxMotion = process.platform === 'linux' && wallpaperOrigin(process.platform, process.env, app.commandLine.getSwitchValue('ozone-platform')) === 'Known'
       const motion = observeWallpaperGeometry(win, () => publishGeometry(readMicaWallpaper.Geometry(win)), {
-        poll: process.platform === 'linux' && wallpaperOrigin(process.platform, process.env, app.commandLine.getSwitchValue('ozone-platform')) === 'Known',
+        poll: fastLinuxMotion,
+        immediate: fastLinuxMotion,
+        pollInterval: fastLinuxMotion ? 8 : 16,
         delay: 16,
       })
-      wallpaperWindows.set(win, publishGeometry)
+      wallpaperWindows.set(win, { publish: publishGeometry, positions })
       wallpaperInvalidators.add(invalidate)
       screen.on('display-metrics-changed', invalidate); screen.on('display-added', invalidate); screen.on('display-removed', invalidate)
-      win.once('closed', () => { motion.close(); wallpaperInvalidators.delete(invalidate); screen.off('display-metrics-changed', invalidate); screen.off('display-added', invalidate); screen.off('display-removed', invalidate) })
+      win.once('closed', () => { motion.close(); positions.reset(); wallpaperInvalidators.delete(invalidate); screen.off('display-metrics-changed', invalidate); screen.off('display-added', invalidate); screen.off('display-removed', invalidate) })
     }
     const frame = event.senderFrame
     const result = await readMicaWallpaper(win, theme, revision)
     if (event.senderFrame !== frame || frame !== event.sender.mainFrame || frame.url !== url) return null
-    wallpaperWindows.get(win)?.(result?.Geometry, true)
+    wallpaperWindows.get(win)?.publish(result?.Geometry, true)
     return result
   })
   const validBrushProfile = profile => profile && ['tint', 'tintAlpha', 'luminosityColor', 'luminosity'].every(key =>

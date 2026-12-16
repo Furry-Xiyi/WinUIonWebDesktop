@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { desktopAcrylicHost, createDesktopAcrylicHost } = require('../desktop-acrylic.cjs');
-const { sourceFor, gsettingsValue, createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry } = require('../mica-wallpaper.cjs');
+const { sourceFor, gsettingsValue, createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry, createWallpaperPlacementMailbox } = require('../mica-wallpaper.cjs');
 
 function windowMock() {
   return Object.assign(new EventEmitter(), {
@@ -141,4 +141,39 @@ test('Gallery sends bounded live geometry updates even when XWayland delays move
   win.emit('move');
   t.mock.timers.tick(114);
   assert.deepEqual(reported,[20,40,60,80,92]);
+});
+test('Linux low latency publishes native moves immediately and samples each changed focused position only once', t => {
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  let x=0, focused=true, shown=true;
+  const reported=[];
+  const win=Object.assign(windowMock(),{
+    getContentBounds:()=>({x,y:0,width:800,height:600}),isFocused:()=>focused,isVisible:()=>shown,
+  });
+  const tracking=observeWallpaperGeometry(win,()=>reported.push(x),{poll:true,delay:16,pollInterval:8,immediate:true});
+  x=18;win.emit('move');win.emit('move');
+  assert.deepEqual(reported,[18]);
+  x=32;t.mock.timers.tick(8);
+  assert.deepEqual(reported,[18,32]);
+  focused=false;x=48;t.mock.timers.tick(16);
+  assert.deepEqual(reported,[18,32]);
+  shown=false;win.emit('resize');
+  assert.deepEqual(reported,[18,32]);
+  shown=true;focused=true;t.mock.timers.tick(8);
+  assert.deepEqual(reported,[18,32,48]);
+  tracking.close();
+  x=92;t.mock.timers.tick(160);win.emit('move');
+  assert.deepEqual(reported,[18,32,48]);
+});
+
+test('a blocked renderer receives only the latest wallpaper position after its earlier frame',()=>{
+  const messages=[];
+  const slot=createWallpaperPlacementMailbox((position,ticket)=>messages.push([position,ticket]));
+  slot.offer(1);
+  for(let i=2;i<=80;i++)slot.offer(i);
+  assert.deepEqual(messages,[[1,1]]);
+  slot.ack(99); assert.deepEqual(messages,[[1,1]]);
+  slot.ack(1); assert.deepEqual(messages,[[1,1],[80,2]]);
+  slot.reset();slot.offer(90);slot.offer(99);
+  slot.ack(2);assert.deepEqual(messages,[[1,1],[80,2],[90,3]]);
+  slot.ack(3);assert.deepEqual(messages,[[1,1],[80,2],[90,3],[99,4]]);
 });

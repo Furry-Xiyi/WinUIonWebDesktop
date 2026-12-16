@@ -2,14 +2,20 @@ const { contextBridge, ipcRenderer } = require('electron')
 if (process.isMainFrame && (process.platform === 'darwin' || process.platform === 'linux') &&
     location.protocol === 'gallery:' && location.host === 'app' && location.pathname === '/WinUIonWeb/') {
   const isSample = new URLSearchParams(location.search).get('systemBackdropSampleKind') === 'SystemBackdrops'
-  if (isSample || !location.search && !window.opener) contextBridge.exposeInMainWorld('winUIOnWebMicaWallpaper', Object.freeze({
+  const motionListeners = new Set()
+  if (isSample || !location.search && !window.opener) {
+  ipcRenderer.on('gallery:mica-position', (_event, geometry, ticket) => {
+    try { for (const callback of [...motionListeners]) callback(geometry) }
+    finally { if (Number.isSafeInteger(ticket)) ipcRenderer.send('gallery:mica-position-applied', ticket) }
+  })
+  contextBridge.exposeInMainWorld('winUIOnWebMicaWallpaper', Object.freeze({
+    CompositorMotion: process.platform === 'linux',
     Read: (theme, revision) => ipcRenderer.invoke('gallery:mica-wallpaper', theme, revision),
     SupportsAcrylic: () => ipcRenderer.invoke('gallery:desktop-acrylic-supported'),
     ApplyAcrylic: (kind, theme, active) => ipcRenderer.invoke('gallery:desktop-acrylic-apply', kind, theme, active),
     SubscribeGeometry(callback) {
-      const listener = (_event, geometry) => callback(geometry)
-      ipcRenderer.on('gallery:mica-position', listener)
-      return () => ipcRenderer.removeListener('gallery:mica-position', listener)
+      motionListeners.add(callback)
+      return () => motionListeners.delete(callback)
     },
     Subscribe(callback) {
       const listener = () => callback()
@@ -17,6 +23,7 @@ if (process.isMainFrame && (process.platform === 'darwin' || process.platform ==
       return () => ipcRenderer.removeListener('gallery:mica-geometry', listener)
     },
   }))
+  }
 }
 if (process.isMainFrame && process.platform === 'win32' && location.protocol === 'gallery:' &&
     location.host === 'app' && location.pathname === '/WinUIonWeb/') {
