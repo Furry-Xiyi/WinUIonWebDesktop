@@ -30,6 +30,15 @@ function getTitleBarPresentation(sample, focused, systemDark) {
 }
 
 const modes = new Set(['custom','center','overlapped','limits','modal','fullscreen','compact'])
+// Native host capabilities, not UI imitations. Wayland delegates placement to its compositor.
+function supportedAppWindowModes(platform = process.platform, session = process.env.XDG_SESSION_TYPE) {
+  if (platform === 'win32') return [...modes, ...titleBarModes]
+  if (platform === 'darwin') return ['custom','center','limits','modal','fullscreen','compact']
+  if (platform === 'linux') return session === 'x11'
+    ? ['custom','center','limits','modal','fullscreen','compact']
+    : ['center','limits','modal','fullscreen']
+  return []
+}
 const integer = (n, min, max) => Number.isInteger(n) && n >= min && n <= max
 const text = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[\u0000-\u001f]/.test(s)
 const parseSample = p => {
@@ -186,4 +195,4 @@ function updateLiveWindow(window, current, sample, workArea, frame) {
   }
   return true
 }
-module.exports = { parseSample, buildWindowOptions, updateLiveWindow, loadFrameAdapter, isTitleBarSample, getTitleBarPresentation }
+module.exports = { supportedAppWindowModes, parseSample, buildWindowOptions, updateLiveWindow, loadFrameAdapter, isTitleBarSample, getTitleBarPresentation }

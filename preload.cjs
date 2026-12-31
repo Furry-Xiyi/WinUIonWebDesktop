@@ -166,6 +166,18 @@ if (process.isMainFrame) {
     window.visualViewport?.addEventListener('scroll', updateSplashCenter)
     navigator.windowControlsOverlay?.addEventListener('geometrychange', updateSplashCenter)
     }
+    // The startup cover and the actual TitleBar use the same device-pixel
+    // geometry. Electron may normalize Windows text-scale zoom after load.
+    const syncStartupCaptionGeometry = () => {
+      const cover = document.getElementById('gallery-startup')
+      if (!cover) return
+      const dpr = devicePixelRatio || 1
+      cover.style.setProperty('--startup-caption-button-width', Math.round(48 * dpr) / dpr + 'px')
+      cover.style.setProperty('--startup-caption-glyph-size', Math.floor(10 * dpr + .00001) / dpr + 'px')
+      cover.style.setProperty('--startup-caption-glyph-offset', -1 / dpr + 'px')
+    }
+    document.addEventListener('DOMContentLoaded', syncStartupCaptionGeometry, { once: true })
+    addEventListener('resize', syncStartupCaptionGeometry)
     let startupCaptionRevision = 0
     const applyStartupCaption = maximized => {
       const button = document.querySelector('#gallery-startup [data-caption="maximize"]')
@@ -298,7 +310,7 @@ if (process.isMainFrame) {
   }
   if (!process.argv.includes('--gallery-sample-caption') && !window.opener && location.protocol === 'gallery:' && location.host === 'app' && location.pathname === '/WinUIonWeb/' && !location.search) contextBridge.exposeInMainWorld('winUIOnWebDesktop', Object.freeze({
     Platform: process.platform,
-    ...(process.platform === 'win32' ? { ShowAppWindow: options => ipcRenderer.invoke('gallery:app-window', options), UpdateAppWindows: options => ipcRenderer.invoke('gallery:update-app-windows', options),
+    ...(['win32','darwin','linux'].includes(process.platform) ? { GetAppWindowModes: () => ipcRenderer.invoke('gallery:app-window-capabilities'), ShowAppWindow: options => ipcRenderer.invoke('gallery:app-window', options), UpdateAppWindows: options => ipcRenderer.invoke('gallery:update-app-windows', options),
       SubscribeAppWindowClosed: callback => {
         const listener = (_event, mode) => callback(mode)
         ipcRenderer.on('gallery:app-window-closed', listener)
@@ -306,6 +318,18 @@ if (process.isMainFrame) {
       },
     } : {}),
     GetCapabilities: () => ipcRenderer.invoke('gallery:capabilities'),
+    SupportsClipboardMonitor: () => ipcRenderer.invoke('gallery:clipboard-monitor-capability'),
+    SetClipboardMonitorEnabled: enabled => ipcRenderer.invoke('gallery:clipboard-monitor-enable',enabled),
+    SubscribeClipboardMonitor: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('gallery:clipboard-changed',listener)
+      return () => ipcRenderer.removeListener('gallery:clipboard-changed',listener)
+    },
+    SupportsClipboardOptions: () => ipcRenderer.invoke('gallery:clipboard-options-capability'),
+    CopyClipboardTextWithOptions: (text, history, roaming) => ipcRenderer.invoke('gallery:clipboard-copy-options',text,history,roaming),
+    SupportsClipboardFiles: () => ipcRenderer.invoke('gallery:clipboard-file-capability'),
+    CopySelectedFiles: () => ipcRenderer.invoke('gallery:clipboard-copy-selected-files'),
+    ReadClipboardFileNames: () => ipcRenderer.invoke('gallery:clipboard-read-file-names'),
     SetTitleBarTheme: dark => ipcRenderer.invoke('gallery:caption-theme', dark),
     ShowNotification: options => ipcRenderer.invoke('gallery:notification', options),
     TakeNotificationSurvey: () => ipcRenderer.invoke('gallery:notification-survey-take'),

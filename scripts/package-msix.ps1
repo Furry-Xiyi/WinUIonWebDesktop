@@ -19,13 +19,15 @@ try {
     if($LASTEXITCODE){throw 'Native helper build failed.'}
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-thin-acrylic.ps1 -Arch $Arch
     if($LASTEXITCODE){throw 'Thin Acrylic helper build failed.'}
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-clipboard-options.ps1 -Arch $Arch
+    if($LASTEXITCODE){throw "Clipboard options helper build failed."}
     & npm.cmd run stage:gallery
     if($LASTEXITCODE){throw 'Gallery staging failed.'}
     & node.exe node_modules/electron-builder/out/cli/cli.js --win --dir "--$Arch" --publish never "--config.directories.output=$output"
     if($LASTEXITCODE){throw 'Electron packaging failed.'}
   }
   $unpacked=Join-Path $output $(if($Arch -eq 'x64'){'win-unpacked'}else{'win-arm64-unpacked'})
-  $meta=Get-Content -Raw -LiteralPath (Join-Path $root 'package.json') | ConvertFrom-Json
+  $meta=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'package.json') | ConvertFrom-Json
   $name=$meta.build.productName
   $exe="$name.exe"
   if (!(Test-Path -LiteralPath (Join-Path $unpacked $exe)) -or !(Test-Path -LiteralPath (Join-Path $unpacked "resources/native-snap/win32-$Arch/taskbar-badge.dll"))){

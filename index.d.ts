@@ -25,7 +25,16 @@ export interface GalleryDesktopNotification {
 }
 export interface GalleryDesktopBridge {
   Platform: 'win32' | 'darwin' | 'linux'
-  GetCapabilities(): Promise<{ Notifications: boolean; NotificationFeatures: GalleryNotificationFeatures; Badges: boolean; BadgeDot: boolean; BadgeGlyphs: boolean; JumpList: boolean }>
+  GetCapabilities(): Promise<{ Notifications: boolean; NotificationFeatures: GalleryNotificationFeatures; Badges: boolean; BadgeDot: boolean; BadgeGlyphs: boolean; JumpList: boolean; JumpListKind?: "WindowsJumpList" | "MacDockMenu" }>
+  GetAppWindowModes?(): Promise<import('winuionweb/windowing').AppWindowSampleMode[]>
+  SupportsClipboardMonitor?(): Promise<boolean>
+  SetClipboardMonitorEnabled?(enabled:boolean): Promise<boolean>
+  SubscribeClipboardMonitor?(callback:()=>void): ()=>void
+  SupportsClipboardOptions?(): Promise<boolean>
+  CopyClipboardTextWithOptions?(text: string, history: boolean, roaming: boolean): Promise<boolean>
+  SupportsClipboardFiles?(): Promise<boolean>
+  CopySelectedFiles?(): Promise<string[] | null>
+  ReadClipboardFileNames?(): Promise<string[] | null>
   ShowAppWindow?(options: import('winuionweb/windowing').AppWindowSampleOptions): Promise<boolean>
   SubscribeAppWindowClosed?(listener: Parameters<NonNullable<import('winuionweb/windowing').AppWindowSampleHost['SubscribeAppWindowClosed']>>[0]): () => void
   UpdateAppWindows?(options: import('winuionweb/windowing').AppWindowSampleOptions): Promise<boolean>

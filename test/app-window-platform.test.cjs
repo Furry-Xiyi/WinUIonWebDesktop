@@ -1,0 +1,12 @@
+const { test }=require('node:test')
+const assert=require('node:assert/strict')
+const {supportedAppWindowModes}=require('../app-window.cjs')
+test('only supported native window modes exposed per platform',()=>{
+  assert.equal(supportedAppWindowModes('win32').length,10)
+  assert.ok(supportedAppWindowModes('darwin').includes('custom'))
+  assert.ok(!supportedAppWindowModes('darwin').includes('overlapped'))
+  assert.ok(!supportedAppWindowModes('linux','wayland').includes('custom'))
+  assert.ok(supportedAppWindowModes('linux','x11').includes('compact'))
+  assert.ok(supportedAppWindowModes('linux','wayland').includes('fullscreen'))
+  assert.deepEqual(supportedAppWindowModes('android'),[])
+})

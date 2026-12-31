@@ -1,4 +1,4 @@
-
+﻿
 param(
   [Parameter(Mandatory)][string]$CertificatePath,
   [ValidateRange(0,65535)][int]$Revision=0,
@@ -11,7 +11,7 @@ $release=Join-Path $root 'release'
 if (!(Test-Path -LiteralPath $release)) { [void][IO.Directory]::CreateDirectory($release) }
 $release=(Resolve-Path -LiteralPath $release).Path
 $prefix=$release+[IO.Path]::DirectorySeparatorChar
-$version=(Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version + ".$Revision"
+$version=(Get-Content -Encoding UTF8 -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version + ".$Revision"
 $name='WinUI on Web Gallery'
 $out=Join-Path $release $version
 $scratch=Join-Path $release ('_staging-'+[Guid]::NewGuid().ToString('N'))
