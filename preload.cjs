@@ -278,6 +278,7 @@ if (process.isMainFrame) {
             captionEnabled = accepted && mode === 'NativeSnap'
             lastRect = ''
             if (captionEnabled) scheduleRect()
+            return accepted === true
           },
           SubscribeCaptionButtonAction: callback => listen('gallery:snap-caption-action', callback),
           SubscribeCaptionButtonState: callback => listen('gallery:snap-caption-state', callback),
@@ -337,6 +338,12 @@ if (process.isMainFrame) {
       const listener = () => callback()
       ipcRenderer.on('gallery:notification-survey-ready', listener)
       return () => ipcRenderer.removeListener('gallery:notification-survey-ready', listener)
+    },
+    TakeNotificationAction: () => ipcRenderer.invoke('gallery:notification-action-take'),
+    SubscribeNotificationAction(callback) {
+      const listener = () => callback()
+      ipcRenderer.on('gallery:notification-action-ready',listener)
+      return () => ipcRenderer.removeListener('gallery:notification-action-ready',listener)
     },
     SetBadge: count => ipcRenderer.invoke('gallery:set-badge', count),
     ClearBadge: () => ipcRenderer.invoke('gallery:clear-badge'),

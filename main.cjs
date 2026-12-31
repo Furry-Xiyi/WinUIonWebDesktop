@@ -3,7 +3,8 @@ const path = require('node:path')
 const { release: osRelease } = require('node:os')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, ipcMain, Menu, dialog, clipboard, ClipboardItem, nativeImage, nativeTheme, net, Notification, protocol, screen, shell, systemPreferences } = require('electron')
-const { APP_URL, appRoute, sampleDocument, samplePopup, standardSampleCaption, startupCenterOffset, waitForStartupFrame, assetPath, notificationPayload, buildNotificationXml, parseNotificationActivation, jumpItems } = require('./contract.cjs')
+const { APP_URL, appRoute, sampleDocument, samplePopup, standardSampleCaption, startupCenterOffset, waitForStartupFrame, assetPath, notificationPayload, parseNotificationActivation, jumpItems, notificationImageFile, windowsToastImageUri, notificationFeatures, notificationControlsSupported, nativeNotificationOptions, localNotificationAction } = require('./contract.cjs')
+const { createLinuxNotifications } = require('./linux-notifications.cjs')
 const { taskMenuKind, setNativeTaskMenu, isNativeFileClipboardSupported, copySelectedFileReferences, readFileReferenceNames } = require('./native-platform-translation.cjs')
 const { loadWindowsDpi, syncWindowsScale } = require('./windows-dpi.cjs')
 const { createMicaWallpaperReader, wallpaperOrigin, observeWallpaperGeometry, createWallpaperPlacementMailbox } = require('./mica-wallpaper.cjs')
@@ -69,7 +70,8 @@ const desktopAcrylic = (() => {
 })()
 // Gallery uses WinUI Tall title bar metrics. The startup cover and the
 // loaded TitleBar must share the same DPI-independent geometry.
-const captionHeight = 48
+const captionHeight = 47
+const captionWidth = 48
 const usesWebCaption = process.platform === 'win32'
 const setNativeSnapRect = require('./windows-snap.cjs').loadWindowsSnap()
 const inkPen = require('./windows-ink-pen.cjs').loadWindowsInkPen()
@@ -104,6 +106,9 @@ const windows = new Set()
 const startupScreens = new WeakMap()
 const active = new Map()
 const notificationSurveys = new Map()
+const notificationActions = new Map()
+const notificationTagTails = new Map()
+const linuxNotificationHost = process.platform === 'linux' ? createLinuxNotifications() : null
 const commonPlatforms = new Set(['win32', 'darwin', 'linux'])
 const readWindowsAccent = require('./windows-accent.cjs').loadWindowsAccent()
 const normalizeSystemAccent = rgba =>
@@ -216,11 +221,7 @@ else {
       Notification.handleActivation(detail => {
         const activation = parseNotificationActivation(detail)
         if (!activation) return
-        void present(activation.Route).then(window => {
-          if (!activation.Survey || !window || window.isDestroyed()) return
-          notificationSurveys.set(window.webContents.id, activation.Survey)
-          window.webContents.send('gallery:notification-survey-ready')
-        }).catch(error => console.error('Notification activation failed:', error))
+        deliverNotificationActivation(activation)
       })
     }
     try {
@@ -497,13 +498,25 @@ async function verifyStartupScreen(window, startupAtHome) {
   if (usesWebCaption) {
     const captions = await contents.executeJavaScript(
       '[...document.querySelectorAll("#gallery-startup .caption button")].map(el => [el.dataset.caption, el.getBoundingClientRect().width, el.getBoundingClientRect().height])')
-    if (JSON.stringify(captions) !== JSON.stringify([['minimize', captionHeight, captionHeight], ['maximize', captionHeight, captionHeight], ['close', captionHeight, captionHeight]])) {
+    if (JSON.stringify(captions) !== JSON.stringify([['minimize', captionWidth, captionHeight], ['maximize', captionWidth, captionHeight], ['close', captionWidth, captionHeight]])) {
       throw new Error('Missing or clipped startup caption buttons')
     }
     const glyphs = await contents.executeJavaScript('[...document.querySelectorAll("#gallery-startup .startup-button-glyph")].map(el => [el.getBoundingClientRect().width, el.getBoundingClientRect().height, getComputedStyle(el).overflow])')
     const dpr = await contents.executeJavaScript('devicePixelRatio')
     const icon = Math.floor(10 * dpr + 0.00001) / dpr
     if (glyphs.length !== 3 || glyphs.some(([width,height,overflow]) => Math.abs(width-icon) > .03 || Math.abs(height-icon) > .03 || overflow !== 'visible')) throw new Error('Incorrect startup caption glyph sizing: ' + JSON.stringify({dpr, icon, glyphs}))
+    if (process.argv.includes('--gallery-smoke-startup-pointer')) {
+      if (!window.isVisible()) window.showInactive()
+      const positions = await contents.executeJavaScript(`[...document.querySelectorAll('#gallery-startup .caption button')].map(b=>{const r=b.getBoundingClientRect();return {name:b.dataset.caption,x:Math.floor(r.x+r.width/2),y:Math.floor(r.y+r.height/2),normal:getComputedStyle(b).backgroundColor}})`)
+      contents.debugger.attach('1.3')
+      try { for (const p of positions) {
+        await contents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:p.x,y:p.y,button:'none'})
+        await new Promise(resolve=>setTimeout(resolve,200))
+        const result=await contents.executeJavaScript(`(()=>{const b=document.querySelector('#gallery-startup [data-caption=${p.name}]');return {hover:b.matches(':hover'),color:getComputedStyle(b).backgroundColor,target:document.elementFromPoint(${p.x},${p.y})?.outerHTML.slice(0,100),region:getComputedStyle(b).getPropertyValue('app-region'),cover:[...['pointerEvents','zIndex','position','opacity','visibility','interactivity'].map(v=>[v,getComputedStyle(b.closest('#gallery-startup'))[v]])],button:getComputedStyle(b).pointerEvents,portal:getComputedStyle(document.querySelector('.win-titlebar-caption-host')).zIndex,stack:document.elementsFromPoint(${p.x},${p.y}).slice(0,5).map(e=>e.id||e.className)}})()`)
+        if (!result.hover || result.color === p.normal || result.cover.find(([key])=>key==='interactivity')?.[1] === 'inert' || !result.target?.includes('data-caption=')) throw new Error('Splash button failed hit test/hover: '+JSON.stringify({p,result}))
+        console.log('Startup pointer and hover PASS',p.name,result.color)
+      } } finally { contents.debugger.detach() }
+    }
     // Exercise an actual shown native window, but keep smoke runs unfocused and transparent.
     if (!window.isVisible()) window.showInactive()
     for (const maximizing of [true, false]) {
@@ -616,19 +629,19 @@ function injectStartupCover(html) {
     (zh
       ? '<button data-caption="minimize" aria-label="最小化" title="最小化">' + minimizeGlyph + '</button><button data-caption="maximize" data-maximize="最大化" data-restore="还原" aria-label="最大化" title="最大化">' + maximizeGlyph + '</button><button data-caption="close" aria-label="关闭" title="关闭">' + closeGlyph + '</button>'
       : '<button data-caption="minimize" aria-label="Minimize" title="Minimize">' + minimizeGlyph + '</button><button data-caption="maximize" data-maximize="Maximize" data-restore="Restore" aria-label="Maximize" title="Maximize">' + maximizeGlyph + '</button><button data-caption="close" aria-label="Close" title="Close">' + closeGlyph + '</button>') + '</div>' : ''
-  const captionCss = startupCaption ? '.caption{position:absolute;top:0;right:0;display:flex;height:48px;-webkit-app-region:no-drag}' +
-    '.caption button{width:var(--startup-caption-button-width,48px);height:48px;display:grid;place-items:center;position:relative;padding:0;border:0;color:inherit;background:transparent}' +
+  const captionCss = startupCaption ? '.caption{position:absolute;top:0;right:0;display:flex;height:47px;app-region:no-drag;-webkit-app-region:no-drag}' +
+    '.caption button{width:var(--startup-caption-button-width,48px);height:47px;display:grid;place-items:center;position:relative;padding:0;border:0;color:inherit;background:transparent;app-region:no-drag;-webkit-app-region:no-drag}' +
     '.caption button:hover{background:rgba(127,127,127,.18)}.caption button:active{background:rgba(127,127,127,.27)}' +
-    '.caption button[data-caption=close]:hover{background:#c42b1c;color:white}.caption button[data-caption=close]:active{background:rgba(196,43,28,.9);color:white}@media(forced-colors:active){.caption button[data-caption=close]:hover,.caption button[data-caption=close]:active{background:Highlight;color:HighlightText}}' +
+    '.caption button[data-caption=close]:hover{background:#c42b1c;color:white}.caption button[data-caption=close]:active{background:var(--startup-close-pressed,#c84031);color:white}@media(forced-colors:active){.caption button[data-caption=close]:hover,.caption button[data-caption=close]:active{background:Highlight;color:HighlightText}}' +
     '.caption button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}' +
     '.caption button .startup-button-glyph{display:block;width:var(--startup-caption-glyph-size,10px);height:var(--startup-caption-glyph-size,10px);pointer-events:none;overflow:visible;transform:translate(var(--startup-caption-glyph-offset,-1px),var(--startup-caption-glyph-offset,-1px))}' +
     '.caption button .restore-glyph{display:none}.caption button[data-maximized] .restore-glyph{display:inline}.caption button[data-maximized] .maximize-glyph{display:none}' : ''
   const linuxThemeCss = supportsColoredOverlay ?
     'html[data-gallery-startup-native-caption] #gallery-startup .caption{display:none}' +
-    '#gallery-startup .startup-drag{position:absolute;inset:0 0 auto;height:48px;-webkit-app-region:drag}' : ''
+    '#gallery-startup .startup-drag{position:absolute;inset:0 0 auto;height:47px;-webkit-app-region:drag}' : ''
   const css = 'body:has(>#gallery-startup:not([data-ready]))>#app{interactivity:inert}' +
     '#gallery-startup{position:fixed;inset:0;z-index:2147483647;overflow:hidden;background:#f3f3f3;color:#1a1a1a;font:14px system-ui;opacity:1;transition:opacity 167ms linear}' +
-    '#gallery-startup[data-system-theme=dark]{background:#202020;color:#fff}' +
+    '#gallery-startup[data-system-theme=dark]{background:#202020;color:#fff;--startup-close-pressed:#b3271d}' +
     (supportsColoredOverlay ? '#gallery-startup:not([data-positioned])>img{visibility:hidden}' : '') +
     '#gallery-startup>img{position:absolute;top:var(--startup-anchor-y,calc(50% + var(--startup-center-y,0px)));left:var(--startup-anchor-x,calc(50% + var(--startup-center-x,0px)));display:block;width:96px;height:96px;object-fit:contain;transform:translate(-50%,-50%)}' +
     '#gallery-startup>p{position:absolute;top:calc(50% + 65px);inset-inline:16px;margin:0;text-align:center}' +
@@ -636,7 +649,7 @@ function injectStartupCover(html) {
     '@media(prefers-reduced-motion:reduce){#gallery-startup{transition:none}}' +
     captionCss.replaceAll('.caption', '#gallery-startup .caption') + linuxThemeCss +
     '@media(forced-colors:active){#gallery-startup{background:Canvas;color:CanvasText}}'
-  const cover = '<div id="gallery-startup" data-system-theme="' + (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') + '" role="status" aria-label="' + (zh ? '正在启动示例库' : 'Starting Gallery') + '">' +
+  const cover = '<div id="gallery-startup" data-winui-window-chrome data-system-theme="' + (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') + '" role="status" aria-label="' + (zh ? '正在启动示例库' : 'Starting Gallery') + '">' +
     '<img draggable="false" alt="" src="data:image/png;base64,' + startupIcon + '">' + (supportsColoredOverlay ? '<div class="startup-drag" aria-hidden="true"></div>' : '') + caption +
     '<p role="status" hidden>' + (zh ? '启动未完成，请关闭窗口后重试。' : 'Startup did not finish. Close the window and try again.') + '</p></div>'
   return html.replace(/<\/head>/i, '<style>' + css + '</style>$&')
@@ -741,6 +754,7 @@ function createStartupScreen(window, color, revealWindow, holdForTest) {
             ) } catch {}
             if (!window.isDestroyed() && !contents.isDestroyed() && startupScreens.get(window) === state) {
               if (supportsColoredOverlay) window.setTitleBarOverlay(captionOverlay(state.captionDark ?? state.dark))
+              if (state.snapRect && activeSnap.get(window) === true) setNativeSnapRect?.(window, state.snapRect)
               cleanup()
               if (!smoke) contents.backgroundThrottling = true
               if (window.isFocused()) contents.focus()
@@ -829,7 +843,7 @@ function createWindow() {
   })
   contents.on('did-navigate', () => desktopAcrylic?.clearRegion(window))
   const notificationContentsId = contents.id
-  contents.once('destroyed', () => notificationSurveys.delete(notificationContentsId))
+  contents.once('destroyed', () => { notificationSurveys.delete(notificationContentsId); notificationActions.delete(notificationContentsId) })
   if (smoke) {
     contents.on('preload-error', (_, filename, error) => console.error(filename, error))
     contents.on('console-message', event => { if (event.level === 'error') console.error(event.message) })
@@ -1461,14 +1475,9 @@ function registerIpc() {
     if (!senderIsTrusted(event)) return
     startupScreens.get(BrowserWindow.fromWebContents(event.sender))?.ready()
   })
-  register('gallery:capabilities', () => ({
+  register('gallery:capabilities', async () => ({
     Notifications: Notification.isSupported(),
-    NotificationFeatures: {
-      HeroImage: process.platform === 'win32' && Notification.isSupported(),
-      Sound: process.platform === 'win32' && Notification.isSupported(),
-      Progress: process.platform === 'win32' && Notification.isSupported(),
-      Controls: supportsInteractiveNotification(),
-    },
+    NotificationFeatures: await getNotificationFeatures(),
     Badges: process.platform === 'win32' ? Boolean(windowsBadge) : commonPlatforms.has(process.platform),
     BadgeDot: process.platform === 'darwin',
     BadgeGlyphs: Boolean(windowsBadge),
@@ -1539,14 +1548,18 @@ function registerIpc() {
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) return false
     activeSnap.set(window, mode === 'NativeSnap')
-    if (mode === 'Web') setNativeSnapRect(window)
+    if (mode === 'Web') { setNativeSnapRect(window); const startup = startupScreens.get(window); if (startup) startup.snapRect = null }
     return true
   })
   ipcMain.on('gallery:snap-caption-rect', (event, values) => {
     if (!setNativeSnapRect || !captionSenderIsTrusted(event) || !Array.isArray(values) || values.length !== 4 ||
         values.some(value => !Number.isInteger(value) || value < 0 || value > 512)) return
     const window = BrowserWindow.fromWebContents(event.sender)
-    if (window && activeSnap.get(window) === true) setNativeSnapRect(window, values)
+    if (window && activeSnap.get(window) === true) {
+      const startup = startupScreens.get(window)
+      if (startup) startup.snapRect = values
+      else setNativeSnapRect(window, values)
+    }
   })
   // Only a trusted Gallery frame may act on its own BrowserWindow.
   ipcMain.handle('gallery:window-control', (event, operation) => {
@@ -1571,6 +1584,16 @@ function registerIpc() {
     const survey = notificationSurveys.get(event.sender.id) ?? null
     notificationSurveys.delete(event.sender.id)
     return survey
+  })
+  ipcMain.handle('gallery:notification-action-take', event => {
+    if (!senderIsTrusted(event)) return null
+    const route = appRoute(event.senderFrame.url)
+    const queue = notificationActions.get(event.sender.id)
+    const index = queue?.findIndex(item => item.Route === route) ?? -1
+    if (index < 0) return null
+    const [item] = queue.splice(index,1)
+    if (!queue.length) notificationActions.delete(event.sender.id)
+    return item.Action
   })
   register('gallery:set-badge', count => setBadge(count === undefined ? -1 : count))
   register('gallery:set-badge-glyph', setBadgeGlyph)
@@ -1603,6 +1626,29 @@ function supportsInteractiveNotification() {
   return process.platform === 'win32' && Notification.isSupported() && typeof Notification.handleActivation === 'function'
 }
 
+async function getNotificationFeatures() {
+  return notificationFeatures(process.platform, Notification.isSupported(), supportsInteractiveNotification(), await linuxNotificationHost?.capabilities())
+}
+
+function deliverNotificationActivation(activation) {
+  if (!activation) return
+  void present(activation.Route).then(window => {
+    if (!window || window.isDestroyed()) return
+    const contents = window.webContents
+    if (activation.Survey) {
+      notificationSurveys.set(contents.id,activation.Survey)
+      contents.send('gallery:notification-survey-ready')
+    }
+    if (activation.Action) {
+      const queue = notificationActions.get(contents.id) ?? []
+      if (queue.length >= 32) queue.shift()
+      queue.push({ Route:activation.Route, Action:activation.Action })
+      notificationActions.set(contents.id,queue)
+      contents.send('gallery:notification-action-ready')
+    }
+  }).catch(error => console.error('Notification activation failed:', error))
+}
+
 function updateOwnNotificationShortcut() {
   if (!app.isPackaged || windowsBadge || smoke) return
   const shortcut = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', product + '.lnk')
@@ -1615,42 +1661,73 @@ function updateOwnNotificationShortcut() {
   } catch (error) { console.warn('Unable to update Gallery notification shortcut:', error.message) }
 }
 
-function nativeImageFile(src) {
-  if (!src) return undefined
-  const target = assetPath(renderer, src)
-  if (!target || !/\.(png|jpe?g|ico)$/i.test(target) || !fs.existsSync(target)) return undefined
-  return target
-}
-
-function toastImageUrl(target) {
-  if (!target) return undefined
-  // The Windows notification service cannot open Electron ASAR virtual paths.
-  const actual = target.replace(/app\.asar([/\\])/, 'app.asar.unpacked$1')
-  return fs.existsSync(actual) ? pathToFileURL(actual).href : undefined
-}
-
 function showNotification(input) {
   const data = notificationPayload(input)
-  if (!data || !Notification.isSupported()) return false
-  const isWindows = process.platform === 'win32'
-  if ((data.Survey && !supportsInteractiveNotification()) || (!isWindows && (data.Progress || data.Sound || data.Image))) return false
-  const icon = nativeImageFile(data.Icon)
-  const image = nativeImageFile(data.Image)
-  if (data.Image && !image) return false
-  const options = { title: data.Title, body: data.Body ?? '', icon: icon ?? iconPath, tag: data.Tag }
-  if (isWindows) {
-    const hero = toastImageUrl(image)
-    if (data.Image && !hero) return false
-    options.toastXml = buildNotificationXml(data, { logo: toastImageUrl(icon), hero })
-  }
-  const notification = new Notification(options)
+  if (!data) return false
+  if (!data.Tag) return showNotificationNow(data)
+  // Serialize only replacements of the same Tag. A different notification is
+  // never delayed by a preview replacement or by Linux's async native close.
+  const task = (notificationTagTails.get(data.Tag) ?? Promise.resolve()).then(() => showNotificationNow(data))
+  const settled = task.catch(error => { console.error('Notification failed:',error); return false })
+  notificationTagTails.set(data.Tag,settled)
+  void settled.finally(() => { if (notificationTagTails.get(data.Tag) === settled) notificationTagTails.delete(data.Tag) })
+  return settled
+}
+
+async function showNotificationNow(data) {
+  const features = await getNotificationFeatures()
+  if (!Notification.isSupported() ||
+      (data.Survey && !features.Controls) || (data.Progress && !features.Progress) ||
+      (data.Sound && !features.Sound) || (data.Image && !features.HeroImage) ||
+      !notificationControlsSupported(data, features, process.platform)) return false
   const key = data.Tag || Symbol()
-  active.get(key)?.close()
-  if (active.size >= 32) {
-    const oldest = active.keys().next().value
-    active.get(oldest)?.close()
-    active.delete(oldest)
+  const replaceActive = async () => {
+    const previous = active.get(key)
+    if (previous) {active.delete(key); await previous.close()}
+    if (active.size >= 32) {
+      const oldest = active.keys().next().value, item=active.get(oldest)
+      active.delete(oldest);await item?.close()
+    }
   }
+  if (process.platform === 'linux' && data.Progress) {
+    await replaceActive()
+    const notification = await linuxNotificationHost.showProgress(data)
+    if (!notification) return false
+    active.set(key, notification)
+    return true
+  }
+  const iconFile = notificationImageFile(renderer, data.Icon)
+  const imageFile = notificationImageFile(renderer, data.Image)
+  const readImage = file => {
+    if (!file) return undefined
+    const result = nativeImage.createFromPath(file)
+    return result.isEmpty() ? undefined : result
+  }
+  const icon = readImage(iconFile), image = readImage(imageFile)
+  if ((data.Icon && !icon) || (data.Image && !image)) return false
+  // Use an ordinary user-owned path outside AppData's MSIX virtualization,
+  // package installation directories and ASAR. The shell runs outside our
+  // package context and can read these local files directly. Only bundled,
+  // validated notification assets are stored here, by their content hash.
+  const notificationCache = path.join(app.getPath('home'), '.winuionwebgallery', 'notification-images')
+  const actionIcons = new Map()
+  if (process.platform === 'win32') for (const action of data.Actions ?? []) {
+    if (!action.Icon) continue
+    const file = notificationImageFile(renderer,action.Icon)
+    if (!readImage(file)) return false
+    const uri = windowsToastImageUri(file,notificationCache)
+    if (!uri) return false
+    actionIcons.set(action.Id,uri)
+  }
+  const options = nativeNotificationOptions(data, {
+    platform: process.platform, icon, image,
+    logoUri: process.platform === 'win32' ? windowsToastImageUri(iconFile, notificationCache) : undefined,
+    heroUri: process.platform === 'win32' ? windowsToastImageUri(imageFile, notificationCache) : undefined,
+    actionIcons,
+  })
+  if (!options) return false
+  const notification = new Notification(options)
+  await replaceActive()
   active.set(key, notification)
   const remove = () => { if (active.get(key) === notification) active.delete(key) }
   if (process.platform !== 'win32') notification.once('close', remove)
@@ -1659,6 +1736,18 @@ function showNotification(input) {
     remove()
     if (!supportsInteractiveNotification()) void present(data.Route).catch(console.error)
   })
+  if (process.platform !== 'win32' && data.Actions?.length) {
+    notification.on('action', (event, legacyIndex) => {
+      const index = event?.actionIndex ?? legacyIndex
+      if (!Number.isInteger(index)) return
+      deliverNotificationActivation(localNotificationAction(data,data.Actions[index]))
+    })
+    if (process.platform === 'darwin' && options.hasReply) notification.on('reply', (event, legacyReply) => {
+      const reply = event?.reply ?? legacyReply
+      if (typeof reply !== 'string') return
+      deliverNotificationActivation(localNotificationAction(data,data.Actions[0],{ [data.Inputs[0].Id]:reply }))
+    })
+  }
   return new Promise(resolve => {
     const timeout = setTimeout(() => complete(false), 4000)
     function complete(result) {

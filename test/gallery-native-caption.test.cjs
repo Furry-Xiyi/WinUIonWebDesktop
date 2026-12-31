@@ -13,7 +13,7 @@ function captionNativeOptions(platform, dark) {
   const beginChild = main.indexOf('function allowSampleWindow(')
   const endChild = main.indexOf('function watchSampleWindow(', beginChild)
   const world = {
-    captionHeight: 48, nativeTheme: { shouldUseDarkColors: dark }, nativeMica: platform === 'win32', standardSampleCaption,
+    captionHeight: 47, nativeTheme: { shouldUseDarkColors: dark }, nativeMica: platform === 'win32', standardSampleCaption,
     usesWebCaption: platform === 'win32', supportsColoredOverlay: platform === 'linux',
     desktopAcrylicHost: { transparentWindows:()=>false },
     iconPath:'app.png', smoke:false, path, __dirname:path.join(__dirname,'..'), setNativeSnapRect: false,
@@ -28,7 +28,7 @@ test('Linux standard popup uses the same native overlay as main window without c
       const child=f.allowSampleWindow('backdrop','gallery://app/WinUIonWeb/#/'+route).overrideBrowserWindowOptions
       assert.equal(child.titleBarStyle,main.titleBarStyle)
       assert.deepEqual(child.titleBarOverlay,main.titleBarOverlay)
-      assert.equal(child.titleBarOverlay.height,48)
+      assert.equal(child.titleBarOverlay.height,47)
       assert.equal(child.titleBarOverlay.symbolColor,dark?'#FFFFFF':'#000000')
     }
     const demo=f.allowSampleWindow('backdrop','gallery://app/WinUIonWeb/#/titlebar').overrideBrowserWindowOptions

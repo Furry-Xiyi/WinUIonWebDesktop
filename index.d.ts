@@ -3,11 +3,36 @@ export interface GalleryNotificationFeatures {
   Sound: boolean
   Progress: boolean
   Controls: boolean
+  Actions?: boolean
+  TextInput?: boolean
+  SelectionInput?: boolean
+  ContextMenu?: boolean
+  IndeterminateProgress?: boolean
+  MaxActions?: number
 }
 
 export interface GalleryNotificationSurvey {
   Rating: number
   Comment: string
+}
+
+export interface GalleryNotificationAction {
+  Id: string
+  Text: string
+  InputId?: string
+  Placement?: 'Button' | 'ContextMenu'
+  Style?: 'Default' | 'Success' | 'Critical'
+  Icon?: string
+}
+
+export type GalleryNotificationInput =
+  { Id: string; Type: 'Text'; Title?: string; Placeholder?: string; DefaultValue?: string } |
+  { Id: string; Type: 'Selection'; Title?: string; Items: { Id: string; Text: string }[]; DefaultValue?: string }
+
+export interface GalleryNotificationActionResult {
+  ActionId: string
+  Inputs: Record<string,string>
+  Tag?: string
 }
 
 export interface GalleryDesktopNotification {
@@ -21,7 +46,9 @@ export interface GalleryDesktopNotification {
   CircularLogo?: boolean
   Attribution?: string
   Survey?: { Placeholder: string; Submit: string; Ratings: string[] }
-  Progress?: { Title: string; Status: string; Value: number; ValueText?: string }
+  Progress?: { Title: string; Status: string; Value: number | 'Indeterminate'; ValueText?: string }
+  Actions?: GalleryNotificationAction[]
+  Inputs?: GalleryNotificationInput[]
 }
 export interface GalleryDesktopBridge {
   Platform: 'win32' | 'darwin' | 'linux'
@@ -42,6 +69,8 @@ export interface GalleryDesktopBridge {
   ShowNotification(options: GalleryDesktopNotification): Promise<boolean>
   TakeNotificationSurvey(): Promise<GalleryNotificationSurvey | null>
   SubscribeNotificationSurvey(listener: () => void): () => void
+  TakeNotificationAction(): Promise<GalleryNotificationActionResult | null>
+  SubscribeNotificationAction(listener: () => void): () => void
   SetBadge(count?: number): Promise<boolean>
   ClearBadge(): Promise<boolean>
   SetBadgeGlyph(glyph: string): Promise<boolean>

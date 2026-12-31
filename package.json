@@ -48,6 +48,7 @@
       "preload.cjs",
       "contract.cjs",
       "native-platform-translation.cjs",
+      "linux-notifications.cjs",
       "badge-glyphs.cjs",
       "windows-snap.cjs",
       "windows-dpi.cjs",
