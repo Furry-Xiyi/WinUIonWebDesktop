@@ -1,6 +1,6 @@
 {
   "name": "winuionweb-desktop",
-  "version": "2027.101.1",
+  "version": "2027.101.2",
   "private": true,
   "description": "Native desktop host for WinUI on Web Gallery",
   "author": "Furry-Xiyi",
@@ -134,5 +134,5 @@
   "optionalDependencies": {
     "koffi": "3.5.0"
   },
-  "releaseVersion": "2027.0101.1.0"
+  "releaseVersion": "2027.0101.2.0"
 }
